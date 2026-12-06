@@ -160,6 +160,64 @@ impl Hull {
         Some(Hull { verts, planes })
     }
 
+    /// Up to 4 well-spread vertices within `band` of the lowest reach along `dir`
+    /// (a unit vector in model space). Returning multiple support points lets the
+    /// wall solver distribute gravity across a resting face or edge instead of
+    /// pumping torque through a single corner.
+    fn support_points(&self, dir: Vec3, band: f32) -> (f32, [Vec3; 4], usize) {
+        let mut low = f32::INFINITY;
+        for v in &self.verts {
+            low = low.min(v.dot(dir));
+        }
+        let mut pts = [Vec3::ZERO; 4];
+        let mut count = 0usize;
+        let mut overflow = false;
+        for &v in &self.verts {
+            if v.dot(dir) <= low + band {
+                if count < 4 {
+                    pts[count] = v;
+                    count += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if !overflow {
+            return (low, pts, count);
+        }
+        // More than 4 vertices in the contact band (e.g. a cylinder or cone base):
+        // pick the 4 extremes along two orthogonal in-plane axes so the quad spans
+        // the whole contact footprint.
+        let up = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let t1 = dir.cross(up).normalize();
+        let t2 = dir.cross(t1);
+        let axes = [t1, -t1, t2, -t2];
+        let mut chosen = [Vec3::ZERO; 4];
+        let mut n = 0usize;
+        for axis in axes {
+            let mut best = Vec3::ZERO;
+            let mut best_d = f32::NEG_INFINITY;
+            for &v in &self.verts {
+                if v.dot(dir) <= low + band {
+                    let d = v.dot(axis);
+                    if d > best_d {
+                        best_d = d;
+                        best = v;
+                    }
+                }
+            }
+            if chosen[..n]
+                .iter()
+                .all(|p| p.distance_squared(best) > VERTEX_MERGE * VERTEX_MERGE)
+            {
+                chosen[n] = best;
+                n += 1;
+            }
+        }
+        (low, chosen, n)
+    }
+
     /// The lowest the hull reaches along `dir` (a unit vector in model space),
     /// and the centroid of the vertices that are down there.
     fn deepest(&self, dir: Vec3, band: f32) -> (f32, Vec3) {
@@ -182,6 +240,17 @@ impl Hull {
 impl Placed<'_> {
     fn to_world(&self, local: Vec3) -> Vec3 {
         self.pos + self.rot * (local * self.scale)
+    }
+
+    /// Up to 4 world-space contact vertices at the hull's lowest reach along `-n`.
+    pub fn support_points_along(&self, n: Vec3) -> (f32, [Vec3; 4], usize) {
+        let local = self.rot.transpose() * n;
+        let band = CONTACT_BAND / self.scale.max(1.0e-3);
+        let (low, mut pts, count) = self.hull.support_points(local, band);
+        for p in &mut pts[..count] {
+            *p = self.to_world(*p);
+        }
+        (n.dot(self.pos) + self.scale * low, pts, count)
     }
 
     /// How far this hull reaches along world direction `-n`, as the smallest
@@ -278,6 +347,71 @@ impl Placed<'_> {
     }
 }
 
+/// Horizontal distance (in the plane perpendicular to `n`) from `pos` to the
+/// convex footprint spanned by `pts`. Zero when `pos` projects inside the
+/// support polygon (stable rest); positive when the centre of mass overhangs
+/// the support edge/vertex (tipping).
+pub fn support_lever(pos: Vec3, n: Vec3, pts: &[Vec3]) -> f32 {
+    if pts.is_empty() {
+        return f32::INFINITY;
+    }
+    let proj = |p: Vec3| {
+        let d = p - pos;
+        d - n * d.dot(n)
+    };
+    if pts.len() == 1 {
+        return proj(pts[0]).length();
+    }
+    let dist_to_seg = |a: Vec3, b: Vec3| -> f32 {
+        let ab = b - a;
+        let len2 = ab.length_squared();
+        if len2 < 1e-12 {
+            a.length()
+        } else {
+            let t = (-a.dot(ab) / len2).clamp(0.0, 1.0);
+            (a + ab * t).length()
+        }
+    };
+    if pts.len() == 2 {
+        return dist_to_seg(proj(pts[0]), proj(pts[1]));
+    }
+    // 3 or 4 points in the contact plane: project to 2D, order around their
+    // centroid into a convex polygon, and check whether the origin lies inside.
+    let up = if n.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let t1 = n.cross(up).normalize();
+    let t2 = n.cross(t1);
+    let mut p2: Vec<[f32; 2]> = pts
+        .iter()
+        .map(|&p| {
+            let d = proj(p);
+            [d.dot(t1), d.dot(t2)]
+        })
+        .collect();
+    let cx = p2.iter().map(|p| p[0]).sum::<f32>() / p2.len() as f32;
+    let cy = p2.iter().map(|p| p[1]).sum::<f32>() / p2.len() as f32;
+    p2.sort_by(|a, b| {
+        let aa = (a[1] - cy).atan2(a[0] - cx);
+        let bb = (b[1] - cy).atan2(b[0] - cx);
+        aa.partial_cmp(&bb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // In CCW order, the origin (0, 0) is inside the convex polygon iff every
+    // directed edge (a -> b) has cross(b - a, -a) >= 0 (i.e. a.x*b.y - a.y*b.x >= 0).
+    let mut inside = true;
+    let mut best = f32::INFINITY;
+    for i in 0..p2.len() {
+        let a = p2[i];
+        let b = p2[(i + 1) % p2.len()];
+        let cross = a[0] * b[1] - a[1] * b[0];
+        if cross < -1e-6 {
+            inside = false;
+        }
+        let va = Vec3::new(a[0], a[1], 0.0);
+        let vb = Vec3::new(b[0], b[1], 0.0);
+        best = best.min(dist_to_seg(va, vb));
+    }
+    if inside { 0.0 } else { best }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +501,24 @@ mod tests {
         assert!((hit.depth - 0.1).abs() < 1e-4, "{}", hit.depth);
         let apart = placed(&hull, Vec3::new(1.2, 0.0, 0.0));
         assert!(a.against_hull(&apart).is_none());
+    }
+
+    #[test]
+    fn support_lever_is_zero_inside_footprint_and_positive_outside() {
+        let quad = [
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
+        ];
+        assert!(support_lever(Vec3::new(0.0, 1.0, 0.0), Vec3::Y, &quad) < 1e-5);
+        assert!(support_lever(Vec3::new(0.5, 1.0, -0.5), Vec3::Y, &quad) < 1e-5);
+        let outside = support_lever(Vec3::new(1.5, 1.0, 0.0), Vec3::Y, &quad);
+        assert!((outside - 0.5).abs() < 1e-4, "expected 0.5, got {outside}");
+
+        let edge = [Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0)];
+        assert!(support_lever(Vec3::new(0.0, 1.0, 0.2), Vec3::Y, &edge) < 1e-5);
+        let off_edge = support_lever(Vec3::new(0.4, 1.0, 0.0), Vec3::Y, &edge);
+        assert!((off_edge - 0.4).abs() < 1e-4, "expected 0.4, got {off_edge}");
     }
 }

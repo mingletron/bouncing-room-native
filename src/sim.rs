@@ -22,7 +22,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Vec3};
 
 use crate::geom::PRIMITIVE_NAMES;
-use crate::hull::{Contact, Hull, Placed};
+use crate::hull::{self, Contact, Hull, Placed};
 
 /// Ceiling on angular speed (rad/s); contacts clamp toward it after any change.
 pub const MAX_SPIN: f32 = 9.0;
@@ -77,9 +77,12 @@ pub const HOLD_MAX_SPEED: f32 = 34.0;
 /// Friction for hull contacts is a Coulomb limit rather than the fraction of
 /// slip the sphere contacts remove; this turns one dial into the other.
 const HULL_FRICTION_SCALE: f32 = 3.5;
-/// Spin a hull keeps per contact. A sphere can roll forever; a faceted body
+/// Spin a hull keeps per live contact. A sphere can roll forever; a faceted body
 /// rocking on an edge has to lose that energy somewhere or it never lies down.
 const HULL_CONTACT_SPIN_KEEP: f32 = 0.985;
+/// Stronger spin damping during resting (non-bouncing) hull contacts so stacked
+/// or flat-lying hulls settle cleanly instead of rocking in a limit cycle.
+const HULL_REST_SPIN_KEEP: f32 = 0.92;
 
 /// Impact rings older than this many entries get dropped.
 pub const MAX_IMPACTS: usize = 48;
@@ -960,6 +963,26 @@ fn resolve_wall(
     let inv_r = 1.0 / b.radius.max(0.05);
     let o = n.cross(b.vel) * inv_r;
     b.ang_vel += (o - w) * grip;
+
+    // During resting contact with a gripped wall/floor, bleed off gentle rolling
+    // energy and let static friction bring slow-creeping bodies to a clean stop.
+    if approach < WALL_REST_SPEED && t.wall_friction > 0.0 {
+        let vt = b.vel - n * b.vel.dot(n);
+        let roll_drag = (t.wall_friction * 0.004).min(0.02);
+        b.vel -= vt * roll_drag;
+        let vt_after = b.vel - n * b.vel.dot(n);
+        let speed = vt_after.length();
+        let spin = b.ang_vel.length();
+        if speed < 0.45 && spin < 1.0 {
+            let brake = (1.0 - t.wall_friction * 0.35).clamp(0.75, 0.96);
+            b.vel -= vt_after * (1.0 - brake);
+            b.ang_vel *= brake;
+            if (b.vel - n * b.vel.dot(n)).length() < 0.025 && b.ang_vel.length() < 0.06 {
+                b.vel = n * b.vel.dot(n);
+                b.ang_vel = Vec3::ZERO;
+            }
+        }
+    }
     clamp_spin(b);
 
     if approach > WALL_IMPACT_SPEED {
@@ -1112,51 +1135,102 @@ fn collide_hull_with_walls(
         if n.dot(b.pos) - reach > offset {
             continue;
         }
-        let (low, point) = placed(hull, b).lowest_along(n);
+        let (low, mut pts, count) = placed(hull, b).support_points_along(n);
         let depth = offset - low;
-        if depth <= 0.0 {
+        if depth <= 0.0 || count == 0 {
             continue;
         }
         b.pos += n * depth;
-        let point = point + n * depth;
-        let r = point - b.pos;
+        for p in &mut pts[..count] {
+            *p += n * depth;
+        }
         let inv_m = 1.0 / b.mass;
         let inv_i = inverse_inertia(b);
 
-        let vn = (b.vel + b.ang_vel.cross(r)).dot(n);
-        if vn >= 0.0 {
+        // Multi-point sequential impulse over the contact footprint: resolves
+        // corner slams and distributes gravity evenly across resting faces/edges
+        // instead of pumping rocking torque through a single point.
+        let passes = if count > 1 { 3 } else { 1 };
+        let mut max_approach = 0.0f32;
+        let mut impact_point = pts[0];
+        let mut any_hit = false;
+        for pass in 0..passes {
+            for &point in &pts[..count] {
+                let r = point - b.pos;
+                let vn = (b.vel + b.ang_vel.cross(r)).dot(n);
+                if vn >= 0.0 {
+                    continue;
+                }
+                any_hit = true;
+                let approach = -vn;
+                if pass == 0 && approach > max_approach {
+                    max_approach = approach;
+                    impact_point = point;
+                }
+                let e = if approach < WALL_REST_SPEED { 0.0 } else { t.restitution };
+                let rn = r.cross(n);
+                let j = (1.0 + e) * approach / (inv_m + inv_i * rn.length_squared());
+                b.vel += n * (j * inv_m);
+                b.ang_vel += rn * (j * inv_i);
+
+                // Coulomb friction on the slip at the contact point, capped by the
+                // normal impulse — so a hull landing on a corner is tripped by it.
+                let vc = b.vel + b.ang_vel.cross(r);
+                let slip = vc - n * vc.dot(n);
+                let speed = slip.length();
+                if speed > 1e-6 {
+                    let dir = slip / speed;
+                    let rt = r.cross(dir);
+                    let jt = (speed / (inv_m + inv_i * rt.length_squared()))
+                        .min(t.wall_friction * HULL_FRICTION_SCALE * j);
+                    b.vel -= dir * (jt * inv_m);
+                    b.ang_vel -= rt * (jt * inv_i);
+                }
+            }
+        }
+
+        if !any_hit {
             continue;
         }
-        let approach = -vn;
-        let e = if approach < WALL_REST_SPEED { 0.0 } else { t.restitution };
-        let rn = r.cross(n);
-        let j = (1.0 + e) * approach / (inv_m + inv_i * rn.length_squared());
-        b.vel += n * (j * inv_m);
-        b.ang_vel += rn * (j * inv_i);
 
-        // Coulomb friction on the slip at the contact point, capped by the
-        // normal impulse — so a hull landing on a corner is tripped by it.
-        let vc = b.vel + b.ang_vel.cross(r);
-        let slip = vc - n * vc.dot(n);
-        let speed = slip.length();
-        if speed > 1e-6 {
-            let dir = slip / speed;
-            let rt = r.cross(dir);
-            let jt = (speed / (inv_m + inv_i * rt.length_squared()))
-                .min(t.wall_friction * HULL_FRICTION_SCALE * j);
-            b.vel -= dir * (jt * inv_m);
-            b.ang_vel -= rt * (jt * inv_i);
+        if max_approach < WALL_REST_SPEED {
+            let keep = if t.wall_friction > 0.0 {
+                let twist_damp = (1.0 - t.wall_friction * 0.25).clamp(0.75, HULL_REST_SPIN_KEEP);
+                if count >= 2 {
+                    twist_damp
+                } else {
+                    HULL_CONTACT_SPIN_KEEP
+                }
+            } else {
+                HULL_CONTACT_SPIN_KEEP
+            };
+            b.ang_vel *= keep;
+            if t.wall_friction > 0.0 && count >= 2 {
+                let vt = b.vel - n * b.vel.dot(n);
+                let roll_drag = (t.wall_friction * 0.04).min(0.12);
+                b.vel -= vt * roll_drag;
+                let lever = hull::support_lever(b.pos, n, &pts[..count]);
+                if lever <= 0.04 * b.scale
+                    && (b.vel - n * b.vel.dot(n)).length() < 0.04
+                    && b.vel.dot(n).abs() < 0.06
+                    && b.ang_vel.length() < 0.09
+                {
+                    b.vel = Vec3::ZERO;
+                    b.ang_vel = Vec3::ZERO;
+                }
+            }
+        } else {
+            b.ang_vel *= HULL_CONTACT_SPIN_KEEP;
         }
-        b.ang_vel *= HULL_CONTACT_SPIN_KEEP;
         clamp_spin(b);
 
-        if approach > WALL_IMPACT_SPEED {
+        if max_approach > WALL_IMPACT_SPEED {
             impacts.push(Impact {
-                pos: point,
+                pos: impact_point,
                 n,
                 color: impact_color(colors, b.shape),
                 base_radius: reach * 0.45,
-                speed: approach,
+                speed: max_approach,
                 shape: b.shape,
                 age: 0.0,
                 life: 0.5,
@@ -1219,8 +1293,13 @@ fn collide_rigid_pair(
         b.vel -= dir * (jt * inv_b);
         b.ang_vel -= rbt * (jt * ii_b);
     }
-    a.ang_vel *= HULL_CONTACT_SPIN_KEEP;
-    b.ang_vel *= HULL_CONTACT_SPIN_KEEP;
+    let spin_keep = if approach < PAIR_REST_SPEED && t.pair_friction > 0.0 {
+        (1.0 - t.pair_friction * 0.2).clamp(0.8, HULL_REST_SPIN_KEEP)
+    } else {
+        HULL_CONTACT_SPIN_KEEP
+    };
+    a.ang_vel *= spin_keep;
+    b.ang_vel *= spin_keep;
     clamp_spin(a);
     clamp_spin(b);
 

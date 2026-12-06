@@ -70,27 +70,107 @@ const TABLE_SIZE: usize = 1 << TABLE_BITS;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 
 /// Timbre per built-in shape, 0 = a dull thud, 1 = a metallic ping. Indexed by
-/// `Body::shape`; anything at or past `PRIMITIVE_NAMES.len()` is an import and gets
-/// [`IMPORT_BRIGHT`] instead, because a file's material is not something this renderer
-/// can hear.
+/// `Body::shape` in the exact order of [`crate::geom::PRIMITIVE_NAMES`]; anything
+/// at or past `PRIMITIVE_NAMES.len()` is an import and gets [`IMPORT_BRIGHT`]
+/// instead, because a file's material is not something this renderer can hear.
 const SHAPE_BRIGHT: [f32; 9] = [
-    0.25, // sphere: the dullest thing in the room, and the only one that always
-          // meets a surface at the same radius
-    0.75, // cube: a corner or a facet, never a smooth roll
-    0.3,  // capsule
-    0.55, // torus: ring, so it sings a little
-    0.8,  // tetrahedron: small, sharp, bright
-    0.7,  // octahedron
-    0.65, // icosahedron
-    0.72, // cone
-    0.6,  // cylinder
+    0.25, // 0: sphere — the dullest thing in the room, and the only one that
+          //    always meets a surface at the same radius
+    0.75, // 1: cube — a corner or a facet, never a smooth roll
+    0.3,  // 2: capsule
+    0.55, // 3: torus — ring, so it sings a little
+    0.72, // 4: cone
+    0.6,  // 5: cylinder
+    0.65, // 6: icosahedron
+    0.8,  // 7: tetrahedron — small, sharp, bright
+    0.7,  // 8: octahedron
 ];
 /// An imported mesh: no way to know whether it is wood or steel, so pick the middle
 /// and let the size carry what the file cannot say.
 const IMPORT_BRIGHT: f32 = 0.5;
-/// Pentatonic ladder in semitones above A1 (57 = A1). Five degrees per octave means
-/// any two hits that land together are consonant, which is the whole point.
-const LADDER: [f32; 5] = [0.0, 3.0, 5.0, 7.0, 10.0];
+/// Pitch quantisation scale for collision sounds.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Scale {
+    #[default]
+    Pentatonic,
+    Major,
+    Minor,
+    Chromatic,
+    /// Unquantised physical pitch derived directly from contact radius.
+    Natural,
+}
+
+impl Scale {
+    pub const ALL: [Scale; 5] = [
+        Scale::Pentatonic,
+        Scale::Major,
+        Scale::Minor,
+        Scale::Chromatic,
+        Scale::Natural,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Scale::Pentatonic => "pentatonic",
+            Scale::Major => "major",
+            Scale::Minor => "minor",
+            Scale::Chromatic => "chromatic",
+            Scale::Natural => "natural",
+        }
+    }
+
+    fn degrees(self) -> Option<&'static [f32]> {
+        match self {
+            Scale::Pentatonic => Some(&[0.0, 3.0, 5.0, 7.0, 10.0]),
+            Scale::Major => Some(&[0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0]),
+            Scale::Minor => Some(&[0.0, 2.0, 3.0, 5.0, 7.0, 8.0, 10.0]),
+            Scale::Chromatic => Some(&[
+                0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0,
+            ]),
+            Scale::Natural => None,
+        }
+    }
+}
+
+/// Material timbre preset for collision synthesis.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Timbre {
+    /// Per-shape brightness (sphere dull … tetrahedron bright).
+    #[default]
+    Default,
+    Metal,
+    Wood,
+    Glass,
+    Rubber,
+}
+
+impl Timbre {
+    pub const ALL: [Timbre; 5] = [
+        Timbre::Default,
+        Timbre::Metal,
+        Timbre::Wood,
+        Timbre::Glass,
+        Timbre::Rubber,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Timbre::Default => "by shape",
+            Timbre::Metal => "metal",
+            Timbre::Wood => "wood",
+            Timbre::Glass => "glass",
+            Timbre::Rubber => "rubber",
+        }
+    }
+}
+
+/// User-selectable sound profile: pitch scale + material timbre.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SoundProfile {
+    pub scale: Scale,
+    pub timbre: Timbre,
+}
+
 /// The ladder's bottom note, in Hz: A1. Nothing in the room rings lower, and 55 Hz is
 /// already below most laptop speakers.
 const LADDER_FLOOR_HZ: f32 = 55.0;
@@ -141,14 +221,27 @@ fn sine_table() -> &'static Vec<f32> {
 
 /// Partial ratios and levels for one voice. A tuning fork is nearly pure; a metal
 /// shell adds high, slightly *inharmonic* partials — not whole-number multiples of the
-/// fundamental, which is precisely what the ear reads as " struck metal" rather than
+/// fundamental, which is precisely what the ear reads as "struck metal" rather than
 /// "organ note". Dull shapes get mostly the fundamental.
+fn partials_for(timbre: Timbre, bright: f32) -> [(f32, f32); 3] {
+    match timbre {
+        Timbre::Default => [(1.0, 1.0), (2.76, bright), (5.4, bright * bright * 0.55)],
+        Timbre::Metal => {
+            let b = (0.65 + 0.35 * bright).min(1.0);
+            [(1.0, 1.0), (2.76, b), (5.4, b * b * 0.65)]
+        }
+        Timbre::Wood => [(1.0, 1.0), (3.93, 0.35 + 0.25 * bright), (6.2, 0.14 * bright)],
+        Timbre::Glass => {
+            let b = (0.55 + 0.45 * bright).min(1.0);
+            [(1.0, 1.0), (2.32, b * 0.85), (4.18, b * b * 0.6)]
+        }
+        Timbre::Rubber => [(1.0, 1.0), (1.5, 0.16 * bright), (2.1, 0.04 * bright)],
+    }
+}
+
+#[cfg(test)]
 fn partials(bright: f32) -> [(f32, f32); 3] {
-    [
-        (1.0, 1.0),
-        (2.76, bright),
-        (5.4, bright * bright * 0.55),
-    ]
+    partials_for(Timbre::Default, bright)
 }
 
 /// A hit in flight. Written from the frame thread's decision and read by the audio
@@ -209,12 +302,14 @@ impl Voice {
 pub struct Hit {
     /// Peak amplitude, 0..1.
     pub gain: f32,
-    /// Fundamental, already snapped to the ladder.
+    /// Fundamental, already snapped to the active scale.
     pub freq: f32,
     /// Ring time, seconds.
     pub life: f32,
     /// 0 = dull thud, 1 = metallic ping.
     pub bright: f32,
+    /// Material timbre shaping the partials and strike transient.
+    pub timbre: Timbre,
     /// -1 = hard left, +1 = hard right, from the contact's x in the room.
     pub pan: f32,
 }
@@ -239,26 +334,32 @@ fn raw_freq_for(radius: f32) -> f32 {
     (98.0 * ratio.powf(1.4)).min(MAX_FUNDAMENTAL)
 }
 
-/// The nearest ladder note at or above `hz`, in Hz. Quantising by `2f.powi(semitones/12)`
-/// keeps the ladder exactly in tune with itself at every octave rather than drifting.
-fn quantise(hz: f32) -> f32 {
-    // Semitones above the ladder floor, then snap to the nearest pentatonic degree.
+/// Snap `hz` onto `scale` (rooted at A1 = 55 Hz), or clamp unquantised for
+/// [`Scale::Natural`]. Quantising by `2^(semitones/12)` keeps every scale in
+/// tune across octaves.
+fn quantise_scale(hz: f32, scale: Scale) -> f32 {
+    let Some(degrees) = scale.degrees() else {
+        return hz.clamp(LADDER_FLOOR_HZ, MAX_FUNDAMENTAL);
+    };
     let semitones = 12.0 * (hz / LADDER_FLOOR_HZ).max(1.0).log2();
     let octave = (semitones / 12.0).floor();
     let within = semitones - octave * 12.0;
-    let mut best = LADDER[0];
+    let mut best = degrees[0];
     let mut best_gap = f32::MAX;
-    for degree in LADDER {
+    for &degree in degrees {
         let gap = (degree - within).abs();
         if gap < best_gap {
             best_gap = gap;
             best = degree;
         }
     }
-    // Snapping can dip below the floor at the bottom of the ladder; keep the note in
-    // range rather than letting the octave arithmetic round it down.
     let semis = (octave * 12.0 + best).max(0.0);
-    LADDER_FLOOR_HZ * 2f32.powf(semis / 12.0)
+    (LADDER_FLOOR_HZ * 2f32.powf(semis / 12.0)).min(MAX_FUNDAMENTAL)
+}
+
+#[cfg(test)]
+fn quantise(hz: f32) -> f32 {
+    quantise_scale(hz, Scale::Pentatonic)
 }
 
 /// How long a hit rings — a percussive event, not a note.
@@ -274,10 +375,18 @@ fn quantise(hz: f32) -> f32 {
     /// boulder has to be audibly bigger than a pebble, and duration is most of how that
     /// is heard. The cap exists so a room of big slow bodies cannot park fourteen voices
     /// at full length indefinitely, and the floor so a bright ping never smears.
-fn life_for(bright: f32, hz: f32) -> f32 {
+fn life_for(timbre: Timbre, bright: f32, hz: f32) -> f32 {
     let low = (220.0 / hz.max(220.0)).min(1.0);
     let base = 0.05 + 0.2 * low;
-    (base * (1.25 - 0.5 * bright)).clamp(0.03, MAX_LIFE)
+    let shaped = base * (1.25 - 0.5 * bright);
+    let scale = match timbre {
+        Timbre::Default => 1.0,
+        Timbre::Metal => 1.15,
+        Timbre::Wood => 0.55,
+        Timbre::Glass => 1.1,
+        Timbre::Rubber => 0.48,
+    };
+    (shaped * scale).clamp(0.03, MAX_LIFE)
 }
 
 /// Pan from a contact position: the room's own x extent, not a guess, so a body
@@ -287,20 +396,33 @@ fn pan_for(pos: Vec3, half_x: f32) -> f32 {
     (pos.x / half_x.max(0.01)).clamp(-1.0, 1.0)
 }
 
-/// Everything about an impact that a voice needs, reduced to a [`Hit`]. Pure: no
-/// allocator, no device, no world — so the mapping is testable on a struct built by
-/// hand, which is how "harder hit is louder" and "smaller body is higher" stay pinned.
+/// Everything about an impact that a voice needs, reduced to a [`Hit`] using the
+/// default pentatonic per-shape profile. Pure: no allocator, no device, no world.
 pub fn hit_for(impact: &Impact, half_x: f32) -> Hit {
+    hit_for_profile(impact, half_x, SoundProfile::default())
+}
+
+/// Like [`hit_for`], shaped by the caller's chosen [`SoundProfile`].
+pub fn hit_for_profile(impact: &Impact, half_x: f32, profile: SoundProfile) -> Hit {
     let bright = match SHAPE_BRIGHT.get(impact.shape) {
         Some(b) => *b,
         None => IMPORT_BRIGHT,
     };
-    let freq = quantise(raw_freq_for(impact.base_radius));
+    let pitch_shift = match profile.timbre {
+        Timbre::Glass => 1.35,
+        Timbre::Rubber => 0.65,
+        _ => 1.0,
+    };
+    let freq = quantise_scale(
+        (raw_freq_for(impact.base_radius) * pitch_shift).min(MAX_FUNDAMENTAL),
+        profile.scale,
+    );
     Hit {
         gain: gain_for(impact.speed),
         freq,
-        life: life_for(bright, freq),
+        life: life_for(profile.timbre, bright, freq),
         bright,
+        timbre: profile.timbre,
         pan: pan_for(impact.pos, half_x),
     }
 }
@@ -411,9 +533,9 @@ impl Mixer {
         wanted.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
         });
-        wanted.truncate(room.max(0));
+        wanted.truncate(room);
         // `(gain, caller id, incoming index, hit)`: the caller's id is what a voice
         // carries, because that is the number that means something outside this module —
         // the frame loop hands over the impact's index in the list it was read from. The
@@ -434,13 +556,19 @@ impl Mixer {
         // A small detune, so two bodies of the same shape and size hitting at the same
         // time are not one voice twice as loud: perfectly matched phases sum exactly.
         let detune = 1.0 + (self.next_f32() - 0.5) * 0.06;
-        let parts = partials(hit.bright);
+        let parts = partials_for(hit.timbre, hit.bright);
         let freqs = [
             hit.freq * detune * parts[0].0,
             hit.freq * detune * parts[1].0,
             hit.freq * detune * parts[2].0,
         ];
         let levels = [parts[0].1, parts[1].1, parts[2].1];
+        let noise_scale = match hit.timbre {
+            Timbre::Wood => 1.35,
+            Timbre::Rubber => 0.45,
+            Timbre::Glass => 0.65,
+            Timbre::Default | Timbre::Metal => 1.0,
+        };
         let table = TABLE_SIZE as f32;
         Voice {
             age: 0.0,
@@ -451,7 +579,7 @@ impl Mixer {
             levels,
             phase: [self.next_f32() * table, self.next_f32() * table, self.next_f32() * table],
             pan: (hit.pan + 1.0) * std::f32::consts::FRAC_PI_4,
-            noise: (0.25 + 0.35 * hit.bright).min(0.7),
+            noise: ((0.25 + 0.35 * hit.bright) * noise_scale).min(0.85),
             noise_life: (hit.life * 0.12).max(0.004),
             rng: self.rng,
         }
@@ -465,10 +593,12 @@ impl Mixer {
         let dt = 1.0 / sample_rate.max(1.0);
         if self.muted || self.volume <= 0.0 || self.voices.is_empty() {
             out.fill(0.0);
-            // Silence still ages the voices: unmuting mid-ring should resume a hit
-            // that has been decaying, not restart one that never happened.
+            // Silence still ages the voices across the whole block (one `dt` per
+            // stereo frame, matching the active loop below): unmuting mid-ring
+            // resumes a hit that has been decaying, rather than stalling it.
+            let elapsed = dt * (out.len() / 2) as f32;
             for voice in &mut self.voices {
-                voice.age += dt;
+                voice.age += elapsed;
             }
             self.voices.retain(|v| v.age < v.life);
             return;
@@ -527,7 +657,7 @@ impl Mixer {
                             .rng
                             .wrapping_mul(6_364_136_223_679_631_411)
                             .wrapping_add(1);
-                        let n = ((voice.rng >> 33) as f32) * (1.0 / 2_147_483_648.0) - 1.0;
+                        let n = ((voice.rng >> 33) as f32) * (2.0 / 2_147_483_648.0) - 1.0;
                         sum += n * voice.noise * nenv;
                     }
                     let a = env * voice.gain * sum * mix;
@@ -620,6 +750,14 @@ impl Audio {
         }
     }
 
+    /// Hits dropped by the polyphony/frame ceiling since the last read.
+    pub fn take_dropped(&self) -> usize {
+        self.mixer
+            .lock()
+            .map(|mut mixer| mixer.take_dropped())
+            .unwrap_or(0)
+    }
+
     /// Pause the stream: the callback stops being called, which is the only teardown
     /// cpal 0.15 offers — `StreamTrait` has `play` and `pause`, and no `shutdown`.
     ///
@@ -647,6 +785,38 @@ impl Audio {
     }
 }
 
+/// Write interleaved stereo `f32` samples into a device buffer of `channels`
+/// interleaved channels: mono downmixes L/R, stereo copies straight through, and
+/// multi-channel outputs place stereo on the front pair and silence the rest.
+fn remix_stereo<T>(stereo: &[f32], out: &mut [T], channels: usize)
+where
+    T: cpal::Sample + cpal::FromSample<f32>,
+{
+    match channels {
+        0 => {}
+        1 => {
+            for (dst, pair) in out.iter_mut().zip(stereo.chunks_exact(2)) {
+                *dst = T::from_sample((pair[0] + pair[1]) * 0.5);
+            }
+        }
+        2 => {
+            for (dst, sample) in out.iter_mut().zip(stereo.iter()) {
+                *dst = T::from_sample(*sample);
+            }
+        }
+        ch => {
+            let zero = T::from_sample(0.0);
+            for (dst, pair) in out.chunks_exact_mut(ch).zip(stereo.chunks_exact(2)) {
+                dst[0] = T::from_sample(pair[0]);
+                dst[1] = T::from_sample(pair[1]);
+                for extra in &mut dst[2..] {
+                    *extra = zero;
+                }
+            }
+        }
+    }
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -658,19 +828,19 @@ where
 {
     let mixer = Arc::clone(mixer);
     let rate = config.sample_rate.0 as f32;
+    let channels = (config.channels as usize).max(1);
+    // Reused across callbacks so the real-time thread does not allocate on every block.
+    let mut stereo: Vec<f32> = Vec::with_capacity(1024 * 2);
     device.build_output_stream(
         config,
         move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-            // Render into an owned stereo buffer of our own, then convert. cpal gives
-            // us a slice whose channel count comes from the device, so the conversion
-            // is where mono/5.1 outputs are absorbed rather than assumed away.
-            let mut buf = vec![0.0f32; data.len()];
-            if let Ok(mut mixer) = mixer.lock() {
-                mixer.render(&mut buf, rate);
+            let frames = data.len() / channels;
+            stereo.resize(frames * 2, 0.0);
+            match mixer.lock() {
+                Ok(mut mixer) => mixer.render(&mut stereo, rate),
+                Err(_) => stereo.fill(0.0),
             }
-            for (out, sample) in data.iter_mut().zip(buf.iter()) {
-                *out = T::from_sample(*sample);
-            }
+            remix_stereo(&stereo, data, channels);
         },
         err_fn,
         None,
@@ -786,18 +956,17 @@ mod tests {
         let out = render_seconds(&mut mixer, 0.05, 44_100.0);
         assert_eq!(peak(&out), 0.0, "muted means muted");
         assert!(mixer.voices() <= 1);
-        // Unmute a moment later: the ring has been decaying the whole time rather than
-        // waiting to be restarted.
-        mixer.set_muted(false);
-        // Longer than any voice can live, so the *tail* of this buffer is what matters:
-        // the first part is the hit finishing its decay, which is correct, and the last
-        // part has nothing left to render.
-        let long = render_seconds(&mut mixer, 3.0, 44_100.0);
+        // Rendering longer than MAX_LIFE while muted must expire the voice on its
+        // own — without needing an unmuted render to finish aging it out.
+        let silent = render_seconds(&mut mixer, MAX_LIFE + 0.05, 44_100.0);
+        assert_eq!(peak(&silent), 0.0, "still muted");
         assert_eq!(mixer.voices(), 0, "the voice aged out while muted");
-        assert!(
-            peak(&long[long.len() / 2..]) == 0.0,
-            "the second half of a three-second render is still sounding, so a voice \
-             outlived its life while muted"
+        mixer.set_muted(false);
+        let after = render_seconds(&mut mixer, 0.05, 44_100.0);
+        assert_eq!(
+            peak(&after),
+            0.0,
+            "unmuting after the voice expired must not replay a stale hit"
         );
     }
 
@@ -874,6 +1043,11 @@ mod tests {
         other.add(&reversed);
         assert_eq!(other.voiced().len(), kept.len(), "same contacts, same count");
         assert!(other.voiced().contains(&999), "the hard hit survives either order");
+        assert_ne!(
+            other.voiced(),
+            kept,
+            "reversing equal-gain contacts changes which ones win the incoming-index tie-break"
+        );
 
         // And the in-flight ceiling fills over frames rather than dropping the burst:
         // four more `add` calls with nothing rendered take it to MAX_VOICES and no
@@ -1107,9 +1281,6 @@ mod tests {
         // Everything still sounds right on a laptop and comes out a semitone and a half
         // sharp on the 48 kHz interface most desktops actually use.
         let measured_at = |rate: f32| -> f32 {
-            // One shape, so the only thing the two rates can differ in is the pitch math.
-                        let mut mixer = Mixer::new(1.0);
-            mixer.add(&[(hit_for(&impact(12.0, 0.35, 1, 0.0), 7.2), 0)]);
             let mono = rendered_hit(0.35, rate, 0.12);
             zero_crossings_per_second(&mono, rate, 0.02)
         };
@@ -1117,7 +1288,8 @@ mod tests {
         let at_48 = measured_at(48_000.0);
         assert!(
             (at_441 - at_48).abs() / at_48 < 0.06,
-            "the same contact measured {at_441} Hz at 44.1 kHz and {at_48} Hz at 48 kHz —              the pitch is being computed against a sample rate the device does not have"
+            "the same contact measured {at_441} Hz at 44.1 kHz and {at_48} Hz at 48 kHz — \
+             the pitch is being computed against a sample rate the device does not have"
         );
     }
 
@@ -1143,7 +1315,7 @@ mod tests {
             ("boulder", 0.9f32, 0usize),
             ("middle sphere", 0.45, 0),
             ("pebble", 0.16, 0),
-            ("tetrahedron", 0.3, 4),
+            ("tetrahedron", 0.3, 7),
         ] {
             let h = hit_for(&impact(9.0, radius, shape, 0.0), 7.2);
             eprintln!(
@@ -1204,12 +1376,132 @@ mod tests {
     fn the_top_of_the_ladder_stays_far_below_nyquist() {
         // Naive table readout aliases once a partial passes half the sample rate, and a
         // dull 44.1 kHz stream would then add a spurious tone rather than a quieter one.
-        let highest = hit_for(&impact(6.0, 0.05, 4, 0.0), 7.2);
+        let highest = hit_for(&impact(6.0, 0.05, 7, 0.0), 7.2);
         let top_partial = highest.freq * partials(highest.bright)[2].0;
         assert!(
             top_partial < 44_100.0 * 0.45,
             "the top partial of the smallest body reaches {top_partial} Hz, which is \
              close enough to Nyquist to alias"
         );
+    }
+
+    #[test]
+    fn shape_brightness_matches_primitive_names_order() {
+        let names = crate::geom::PRIMITIVE_NAMES;
+        assert_eq!(SHAPE_BRIGHT.len(), names.len());
+        let bright_of = |want: &str| {
+            let idx = names
+                .iter()
+                .position(|&n| n == want)
+                .unwrap_or_else(|| panic!("missing primitive {want}"));
+            hit_for(&impact(8.0, 0.4, idx, 0.0), 7.2).bright
+        };
+        assert_eq!(bright_of("sphere"), 0.25);
+        assert_eq!(bright_of("tetrahedron"), 0.8);
+        assert_eq!(bright_of("cone"), 0.72);
+        assert_eq!(bright_of("cylinder"), 0.6);
+        assert_eq!(bright_of("octahedron"), 0.7);
+        assert!(
+            bright_of("tetrahedron") > bright_of("sphere"),
+            "tetrahedron should be the brightest built-in and sphere the dullest"
+        );
+    }
+
+    #[test]
+    fn remix_stereo_handles_mono_stereo_and_surround() {
+        let stereo = [0.2f32, 0.6, -0.4, 0.8];
+
+        let mut mono = [0.0f32; 2];
+        remix_stereo(&stereo, &mut mono, 1);
+        assert!((mono[0] - 0.4).abs() < 1e-6);
+        assert!((mono[1] - 0.2).abs() < 1e-6);
+
+        let mut two = [0.0f32; 4];
+        remix_stereo(&stereo, &mut two, 2);
+        assert_eq!(two, stereo);
+
+        let mut surround = [99.0f32; 12];
+        remix_stereo(&stereo, &mut surround, 6);
+        assert_eq!(&surround[0..6], &[0.2, 0.6, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&surround[6..12], &[-0.4, 0.8, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn strike_transient_has_no_dc_bias() {
+        // Average over many hits' opening 2 ms where the noise burst dominates: a
+        // noise term biased to [-1, 0) drags the mean sharply negative.
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        let mut mixer = Mixer::new(1.0);
+        for i in 0..40u64 {
+            mixer.clear();
+            mixer.add(&[(hit_for(&impact(12.0, 0.3, 7, 0.0), 7.2), i)]);
+            let out = render_seconds(&mut mixer, 0.005, 48_000.0);
+            for s in out {
+                sum += s as f64;
+                count += 1;
+            }
+        }
+        let mean = sum / count as f64;
+        assert!(
+            mean.abs() < 0.03,
+            "mean sample across strike transients was {mean:.4}, indicating a DC bias"
+        );
+    }
+
+    #[test]
+    fn every_scale_and_timbre_stays_monotonic_short_and_below_nyquist() {
+        for scale in Scale::ALL {
+            let mut last = f32::MAX;
+            for i in 0..30 {
+                let r = 0.08 + i as f32 * 0.03;
+                let h = hit_for_profile(
+                    &impact(10.0, r, 7, 0.0),
+                    7.2,
+                    SoundProfile {
+                        scale,
+                        timbre: Timbre::Default,
+                    },
+                );
+                assert!(
+                    h.freq <= last + 1e-4,
+                    "{scale:?}: pitch rose as radius grew at r={r} ({} > {last})",
+                    h.freq
+                );
+                last = h.freq;
+            }
+        }
+        // Natural preserves non-semitone frequencies where quantised scales snap them.
+        let natural = hit_for_profile(
+            &impact(10.0, 0.37, 0, 0.0),
+            7.2,
+            SoundProfile {
+                scale: Scale::Natural,
+                timbre: Timbre::Default,
+            },
+        );
+        let raw = raw_freq_for(0.37);
+        assert!((natural.freq - raw).abs() < 1e-4);
+
+        for timbre in Timbre::ALL {
+            let h = hit_for_profile(
+                &impact(12.0, 0.05, 7, 0.0),
+                7.2,
+                SoundProfile {
+                    scale: Scale::Chromatic,
+                    timbre,
+                },
+            );
+            assert!(h.life <= MAX_LIFE + 1e-6, "{timbre:?} exceeded MAX_LIFE");
+            let top = h.freq * partials_for(timbre, h.bright)[2].0;
+            assert!(
+                top < 44_100.0 * 0.45,
+                "{timbre:?} top partial {top} Hz too close to Nyquist"
+            );
+            let mut mixer = Mixer::new(1.0);
+            mixer.add(&[(h, 0)]);
+            let out = render_seconds(&mut mixer, 0.05, 48_000.0);
+            assert!(peak(&out) > 0.02 && peak(&out) <= 1.0 + 1e-6, "{timbre:?} peak {}", peak(&out));
+        }
     }
 }

@@ -93,15 +93,19 @@ spec could decide, because WebGPU's framebuffer convention inverts GL's.
 | `h` | hide the whole HUD — for a clean picture; `h` again brings it back |
 | `f` | full screen (the display's native mode) |
 | `o` | open files in the system's own dialog |
+| `p` | save a clean PNG screenshot of the scene (without the HUD) |
 | `v` | start or stop recording a clip |
-| `s` | collision sound on or off; the panel also has a volume slider |
+| `s` | collision sound on or off; the panel also has volume, scale and material controls |
 
-The panel carries sliders for gravity, bounce, simulation speed, body count (0
+The panel carries one-click scene presets (Classic, Zero-G, Ice Rink, Faceted Stack,
+Avalanche, Moon); sliders for gravity, bounce, simulation speed, body count (0
 empties the room, 4000 fills it), air drag, wall grip, body grip and spin
-coupling; a rewind slider; toggles for body-body collisions, hull colliders, sound,
-wireframe, shadows, sparks, trails and auto-orbit; buttons for pause, step, kick,
-reset, clear, spawn, record and re-seed; a picker for which of the nine
-primitives the next spawn adds and how big it is; and a seed box.
+coupling; a rewind slider; toggles for body-body collisions, hull colliders, sound
+(plus scale and material timbre presets), wireframe, shadows, sparks, trails and
+auto-orbit; buttons for pause, step, kick, reset, clear, spawn, screenshot, record
+and re-seed; a picker for which of the nine primitives the next spawn adds and how
+big it is; a seed box; and per-import controls to spawn extra copies (`+1`), remove
+individual imports (`×`), or rotate CAD Z-up files into Y-up.
 
 **Rewind** keeps one snapshot per simulated frame — up to 900 of them, or 128 MB,
 whichever runs out first, so a room of thousands remembers a few seconds rather
@@ -174,11 +178,11 @@ arrives, by whichever route, obeys four rules:
 2. **Normalised to a unit bounding radius**, measured to the farthest vertex, so
    the file's units are never trusted — a cube authored in millimetres and one
    authored in kilometres import alike.
-3. **Inside the renderer's 16-bit index budget.** Oversized meshes are welded (an
-   STL writes one vertex per corner, which welds down by about 3x) and then have
-   whole faces **sampled out at an even stride** rather than cut from the tail:
-   files are written in spatially coherent order, so a tail-cut draws half an
-   object while its collider still spans the whole thing.
+3. **Inside the renderer's vertex budget.** Index buffers use 32-bit `u32` indices
+   (lifting the old 16-bit 65k ceiling to 1 000 000 vertices). Meshes are welded
+   first (an STL writes one vertex per corner, which welds down by about 3x), and
+   extreme scans past the vertex budget have whole faces **sampled out at an even
+   stride** rather than cut from the tail.
 4. **Given wireframe edges**, synthesised from the triangles, so the `w` overlay
    works for imports too.
 
@@ -318,27 +322,28 @@ included".
   is dropped, and OBJ and STL imports cycle a small palette. A converted file keeps
   whatever colour the converter chose to write into the glTF, which is not necessarily
   what the source said.
-- **Quitting during a conversion leaves the tool running.** It is not stopped: it runs to
-  its 120 s ceiling after the window is gone, and its temporary directory is left behind.
-  `x` (clear every body) does cancel what is queued and discards answers that come back,
-  so the room stays empty — the leftover is process and disk, not geometry.
+- **Quitting or clearing during a conversion stops the tool cleanly.** Both `x`
+  (clear all) and closing the window cancel any running converter subprocess and
+  remove its temporary directory rather than leaving it running in the background.
 - **Six formats need a tool this app does not ship.** `.fbx`, `.blend`, `.usd`,
   `.usda`, `.usdc` and `.usdz` are converted by Blender (or assimp, for FBX only), so
   they work where one of those is installed and say so where neither is. `BLENDER` and
   `ASSIMP` point at non-standard installs. A cube costs about a second to convert
   here; nothing heavier was measured, and a conversion that outlives 120 s is stopped
   and reported rather than left running.
-- **No up-axis or unit inference.** OBJ and STL carry neither, so the file's axes are
-  kept as modelled: a Z-up CAD part lands on its side. For a converted file the
-  converter decides instead — and the import's notes say that is what happened.
+- **No automatic up-axis or unit inference.** OBJ and STL carry neither, so the
+  file's axes are kept as modelled unless the **Z-up (CAD)** checkbox (or `--z-up`
+  on the probe) is enabled, which rotates incoming files −90° around X into Y-up.
+  For a converted file the converter decides first — and the import's notes say that
+  is what happened.
 - **Four new sounds per frame, fourteen at once.** Beyond that the loudest wins, which
   is a decision about a 3000-body room rather than a limitation of the mixer: hearing
   every contact in a pile is not information, it is a rumble.
 - **Sound is the one part no test can finish.** The mapping, the caps, the pan, the
-  envelope and the sample-rate handling are all tested against a fake buffer with no
-  device involved (18 of them), but whether it *sounds* right is not testable, no CI
+  envelope, channel remixing and the sample-rate handling are all tested against a fake
+  buffer with no device involved, but whether it *sounds* right is not testable, no CI
   machine has an audio device, and the Linux build's ALSA dependency is only exercised by
-  the release workflow, not locally here.
+  the release workflow.
 - **Trails cover the first 500 bodies.** Thousands of them are a blur, and they
   are rebuilt and uploaded every frame.
 - **The six converted formats are checked on development machines, not in CI.**

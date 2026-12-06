@@ -48,7 +48,7 @@ Y-up, world units; the room spans x/z in `[-halfX, halfX]` and y in `[0, halfY]`
 | Owner | Files |
 | --- | --- |
 | integrator | `src/lib.rs`, `src/main.rs`, `src/app.rs`, `src/camera.rs`, `src/gfx.rs`, `src/gpu_types.rs`, `src/import.rs`, `src/record.rs`, `src/effects.rs`, `src/audio.rs`, `src/bin/probe.rs`, `README.md`, `docs/`, `Cargo.toml`, `.github/` |
-| simulation port | `src/sim.rs`, `src/hull.rs`, `src/geom.rs`, `tests/sim_invariants.rs`, `tests/new_physics.rs`, `scratch-sim/` |
+| simulation port | `src/sim.rs`, `src/hull.rs`, `src/geom.rs`, `tests/sim_invariants.rs`, `tests/new_physics.rs` |
 | shader port | `shaders/lit.wgsl`, `shaders/line.wgsl`, `shaders/flat.wgsl`, `shaders/shadow.wgsl`, `shaders/trail.wgsl` |
 | either, with a note | `tests/import_fixtures.rs`, `tests/gpu_layout.rs`, `tests/fixtures/` |
 
@@ -132,7 +132,7 @@ the shader early-outs without unbinding anything.
 ## Mesh and vertex format
 
 A mesh is `geom::Mesh { name: &'static str, vertices: Vec<Vertex>, indices:
-Option<Vec<u16>>, edges: Vec<u16>, colors: Option<Vec<[u8; 4]>> }`
+Option<Vec<u32>>, edges: Vec<u32>, colors: Option<Vec<[u8; 4]>> }`
 (`src/geom.rs:42-52`). `None` indices means the vertex list *is* the triangle list;
 `edges` are GL_LINES-style pairs for wireframes and the room outline; `colors` is
 per-vertex RGBA8, honoured **only when its length equals the vertex count**
@@ -461,13 +461,10 @@ Four rules, all enforced in `finish`, none re-checked by the caller:
    half the box diagonal. On an irregular model that diagonal is a corner no vertex
    occupies, so scaling by it left the mesh smaller than its collider: an import
    touched the floor in the simulation while floating above it on screen.
-3. **Inside the u16 index budget** (`MAX_VERTS = 65_532`). Weld first (position
-   **and** normal, so faceted models stay faceted), then, if still over, sample
-   whole faces out at an even stride — never cut from the tail, because files are
-   written in spatially coherent order and a tail-cut draws half an object while its
-   collider still spans the whole thing. `MAX_EDGE_PAIRS = 60_000` caps the
-   wireframe; the stride is sized from the corner count, and since welding can only
-   lower the vertex count it cannot overshoot.
+3. **Inside the vertex budget** (`MAX_VERTS = 1_000_000`, indexed with `u32`). Weld
+   first (position **and** normal, so faceted models stay faceted), then, if still
+   over, sample whole faces out at an even stride — never cut from the tail.
+   `MAX_EDGE_PAIRS = 60_000` caps the wireframe.
 4. **`edges` synthesised** from the triangles, or the `w` overlay would draw nothing
    for an import.
 
@@ -556,24 +553,14 @@ quietly by a later edit:
   indices follow it), an in-flight conversion is left alone rather than reported as an
   error, and a worker that died surfaces as a message instead of leaving the panel
   promising *converting…* for the rest of the session.
-- **Clear all cancels both halves.** `x` empties `pending` *and* drops the receivers, so
-  a file dropped between frames and a conversion still running cannot put a body back
-  into the room the viewer just emptied. Dropping a receiver is the whole cancellation:
-  the worker's `send` fails and is ignored. The tool already running is **not** stopped —
-  `run_capped` has no cancellation hook — so it finishes, holding its CPU and its temp
-  directory, and throws the result away.
-
-One residue is stated rather than fixed: **quitting the app during a conversion leaves
-the temp directory behind and lets the tool run on**. A `Drop` guard cannot help at
-process exit — the worker thread dies with the process, and the name is never reused —
-and the orphaned Blender burns a core until its own 120 s budget ends, after the window
-is gone. Closing it needs two things neither is in place: a cancel flag `run_capped`
-polls between its 50 ms waits, and `App::exiting` joining the worker's `JoinHandle`
-after setting it (the handle would join the `converting` tuple, which already carries the
-file name). That is a real change to the conversion API — `import_path` grows a way to be
-told to stop — so it is left here as the next thing to do rather than done halfway.
-Nothing else about the queue is unowned: `x` already drops both the queue and the
-answers, which is the case a viewer actually hits.
+- **Clear all and exit cancel both halves.** `x` empties `pending`, raises the
+  cancellation flag on any running conversion (`import_path_cancelable`), and drops
+  the receivers so a file dropped between frames or a running tool cannot put a body
+  back into the room the viewer just emptied. `run_capped` polls that flag every
+  50 ms, kills and reaps the child, and lets `Scratch`'s `Drop` guard remove the
+  temp directory. `App::exiting` does the same and joins the worker's `JoinHandle`
+  so closing the window mid-conversion leaves neither an orphaned subprocess nor a
+  temp directory behind.
 
 And a convertible path is checked for existence before a converter is started, so a
 mistyped panel entry (`scene.blend` where the file is `scene1.blend`) answers "no such
@@ -611,11 +598,9 @@ built-ins and clears history. Imported GPU buffers are truncated away rather tha
 freed: `Gfx` has no eviction, and a handful of meshes is not worth inventing one
 for.
 
-**A buffer invariant the index format implies:** `Gfx::upload_mesh` pads index and
-edge lists to `COPY_BUFFER_ALIGNMENT` (4 bytes). u16 entries cost 2 bytes, so an odd
-entry count is `2 mod 4` and wgpu rejects the copy outright. Every generated
-primitive happens to have an even triangle count, which is how this stayed latent
-until an import sampled down to an odd one.
+**Index buffer alignment:** `Mesh::indices` and `Mesh::edges` are `u32` (4 bytes
+each), which inherently satisfies `wgpu::COPY_BUFFER_ALIGNMENT` (4 bytes) for both
+odd and even index counts without padding.
 
 ## Building, and what the profile can and cannot do
 
@@ -776,8 +761,6 @@ Things a future change could break silently, because nothing checks them:
   shapes that may be gone.
 - **Trails and sparks have no pixel coverage** — the probe passes `lines: &[]` — so
   they are unit-tested only.
-- A clip whose encoder is still finishing when the window closes is not joined at
-  exit, which can truncate the GIF.
 - `pick_surface_format` falls back to `formats[0]`, which would panic on an empty
   capability list. Unreachable in practice, but it is the one place "the pipelines
   must agree with whatever we picked" rests on an unwrap.
@@ -793,10 +776,6 @@ Things a future change could break silently, because nothing checks them:
   which has never run — a plain `cargo build` on a bare Linux box is untested here.
 - **Recorded clips are silent.** A GIF has no audio track, so a captured demo carries
   none of the sound the app was making. Nothing in the recording path can add one.
-- **Quitting mid-conversion orphans the tool.** The child runs to its 120 s ceiling with
-  no window left, and its temp directory survives, because a `Drop` guard cannot run at
-  process exit and the name is never reused. Closing it means a cancel flag `run_capped`
-  polls and a `JoinHandle` join from `App::exiting` — see the converter section.
 - **Nothing drives a converted import through the window layer end to end.** The queue,
   the drain and the cancellation are tested as functions (`App::take_finished`); the
   conversion itself is tested through `import_path` and through the probe. What no test

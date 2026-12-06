@@ -45,6 +45,7 @@ probe [options]
                      too; repeatable. Read in this process: .obj, .stl, .gltf, .glb.
                      Converted by Blender or assimp first, which costs seconds:
                      .fbx, .blend, .usd, .usda, .usdc, .usdz
+  --z-up             rotate imported objects from Z-up (CAD convention) into Y-up
   --wireframe        draw the edge overlay as well as the solids (the visibility
                      check reads solid pixels either way)
   --gif S            then record S more seconds as an animated GIF beside the PNG
@@ -125,6 +126,8 @@ struct Args {
     /// Files to import into the scene, each of which then has to pass the same
     /// visibility check as a generated primitive.
     imports: Vec<PathBuf>,
+    /// Rotate imported files from Z-up into Y-up.
+    z_up: bool,
     /// Seconds of animation to record after the still, as a GIF; 0 for none.
     gif: f32,
     /// Imports collide as their bounding spheres, as they did before hulls.
@@ -134,6 +137,13 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(iter: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut args = Args {
         out: PathBuf::from("probe.png"),
         width: 900,
@@ -146,20 +156,35 @@ fn parse_args() -> Result<Args, String> {
         hud: false,
         wireframe: false,
         imports: Vec::new(),
+        z_up: false,
         gif: 0.0,
         no_hulls: false,
         primitive_hulls: false,
     };
 
-    let mut argv = std::env::args().skip(1);
-    while let Some(flag) = argv.next() {
-        // Value-taking flags read their argument out of `argv` so that
-        // `--width=900` and `--width 900` both work.
-        let mut value = |name: &str| -> Result<String, String> {
-            argv.next()
-                .ok_or_else(|| format!("{name} needs a value"))
+    let mut argv = iter.into_iter();
+    while let Some(raw) = argv.next() {
+        // Split `--flag=value` so both `--width=900` and `--width 900` work.
+        let (flag, inline) = match raw.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (raw.as_str(), None),
         };
-        match flag.as_str() {
+        let mut value = |name: &str| -> Result<String, String> {
+            match inline {
+                Some(v) => Ok(v.to_owned()),
+                None => argv
+                    .next()
+                    .ok_or_else(|| format!("{name} needs a value")),
+            }
+        };
+        let no_inline = |name: &str| -> Result<(), String> {
+            if inline.is_some() {
+                Err(format!("{name} takes no value"))
+            } else {
+                Ok(())
+            }
+        };
+        match flag {
             "--out" => args.out = PathBuf::from(value("--out")?),
             "--width" => args.width = value("--width")?.parse().map_err(|_| "--width: N")?,
             "--height" => args.height = value("--height")?.parse().map_err(|_| "--height: N")?,
@@ -182,14 +207,39 @@ fn parse_args() -> Result<Args, String> {
                 other => return Err(format!("--front-face: cw | ccw | both, not {other}")),
             },
             "--import" => args.imports.push(PathBuf::from(value("--import")?)),
-            "--wireframe" => args.wireframe = true,
+            "--z-up" => {
+                no_inline("--z-up")?;
+                args.z_up = true;
+            }
+            "--wireframe" => {
+                no_inline("--wireframe")?;
+                args.wireframe = true;
+            }
             "--gif" => args.gif = value("--gif")?.parse().map_err(|_| "--gif: S")?,
-            "--no-hulls" => args.no_hulls = true,
-            "--primitive-hulls" => args.primitive_hulls = true,
-            "--hud" => args.hud = true,
-            "--no-shadows" => SHADOWS.store(false, std::sync::atomic::Ordering::Relaxed),
-            "--no-rings" => args.rings = false,
-            "--keep-rings" => args.rings = true,
+            "--no-hulls" => {
+                no_inline("--no-hulls")?;
+                args.no_hulls = true;
+            }
+            "--primitive-hulls" => {
+                no_inline("--primitive-hulls")?;
+                args.primitive_hulls = true;
+            }
+            "--hud" => {
+                no_inline("--hud")?;
+                args.hud = true;
+            }
+            "--no-shadows" => {
+                no_inline("--no-shadows")?;
+                SHADOWS.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            "--no-rings" => {
+                no_inline("--no-rings")?;
+                args.rings = false;
+            }
+            "--keep-rings" => {
+                no_inline("--keep-rings")?;
+                args.rings = true;
+            }
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("unknown option {other}")),
         }
@@ -267,11 +317,14 @@ fn main() {
     // Imported geometry goes through the same reader the app uses, which is what
     // makes a passing probe say "this mesh is drawn and visible" rather than
     // merely "it parsed".
+    let import_opts = import::ImportOptions { z_up: args.z_up };
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
     let imports: Vec<import::Import> = args
         .imports
         .iter()
         .map(|path| {
-            import::import_path(path).unwrap_or_else(|e| panic!("probe: --import {e}"))
+            import::import_path_with(path, import_opts, &never_cancel)
+                .unwrap_or_else(|e| panic!("probe: --import {e}"))
         })
         .collect();
     for import in imports.iter() {
@@ -310,7 +363,7 @@ fn main() {
     // asked, and each import's own hull unless told not to.
     let mut colliders: Vec<Option<std::sync::Arc<Hull>>> = vec![None; geom::PRIMITIVE_NAMES.len()];
     if args.primitive_hulls {
-        for i in [1usize, 4, 5, 6, 7, 8] {
+        for i in [1usize, 2, 3, 4, 5, 6, 7, 8] {
             let points: Vec<Vec3> = shapes[i].mesh.vertices.iter().map(|v| Vec3::from(v.position)).collect();
             colliders[i] = Hull::from_points(&points).map(std::sync::Arc::new);
         }
@@ -1209,4 +1262,45 @@ fn write_png(path: &std::path::Path, frame: &Frame) {
     writer
         .write_image_data(&frame.pixels)
         .expect("probe: PNG data failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_both_space_and_equals_value_forms() {
+        let parsed = parse_args_from(
+            [
+                "--width=1280",
+                "--height",
+                "800",
+                "--count=40",
+                "--seed=0xBEEF",
+                "--seconds=1.5",
+                "--front-face=ccw",
+                "--import=a.obj",
+                "--import",
+                "b.stl",
+                "--wireframe",
+                "--out=out.png",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("both flag forms should parse");
+        assert_eq!((parsed.width, parsed.height), (1280, 800));
+        assert_eq!(parsed.count, 40);
+        assert_eq!(parsed.seed, 0xBEEF);
+        assert!((parsed.seconds - 1.5).abs() < 1e-6);
+        assert_eq!(parsed.front_faces, vec![wgpu::FrontFace::Ccw]);
+        assert_eq!(parsed.imports, vec![PathBuf::from("a.obj"), PathBuf::from("b.stl")]);
+        assert!(parsed.wireframe);
+        assert_eq!(parsed.out, PathBuf::from("out.png"));
+    }
+
+    #[test]
+    fn cli_rejects_inline_values_on_boolean_flags() {
+        assert!(parse_args_from(["--wireframe=true".to_owned()]).is_err());
+    }
 }

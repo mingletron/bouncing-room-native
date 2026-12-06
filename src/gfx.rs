@@ -246,23 +246,12 @@ pub struct RenderTarget<'a> {
     pub height: u32,
 }
 
-/// A u16 index list as the bytes `Queue::write_buffer` will accept.
+/// A u32 index list as the bytes `Queue::write_buffer` will accept.
 ///
-/// wgpu requires both a buffer's size and the length of a write into it to be a
-/// multiple of `COPY_BUFFER_ALIGNMENT` (4 bytes). An index list costs 2 bytes an
-/// entry, so an *odd* number of entries lands on 2 mod 4 and the copy is rejected
-/// outright. Every mesh this renderer had before files existed happened to have an
-/// even triangle count, which is why it took an imported object to find this:
-/// [`crate::import`] samples faces out of oversized meshes and is content to leave
-/// an odd number of them behind.
-///
-/// The padding is never drawn. `GpuMesh` stores the real index count alongside the
-/// buffer, and that count is what `draw_indexed` is given.
-fn padded_index_bytes(indices: &[u16]) -> Vec<u8> {
-    let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
-    let mut bytes = bytemuck::cast_slice(indices).to_vec();
-    bytes.resize(bytes.len().div_ceil(align) * align, 0);
-    bytes
+/// Each `u32` is 4 bytes — already equal to `wgpu::COPY_BUFFER_ALIGNMENT` — so
+/// odd and even index counts alike are aligned without padding.
+fn index_bytes(indices: &[u32]) -> &[u8] {
+    bytemuck::cast_slice(indices)
 }
 
 /// The six view-projections of a shadow cube centred on `light`, in the cube
@@ -839,28 +828,27 @@ impl Gfx {
         self.queue.write_buffer(&color_buffer, 0, color_bytes);
 
         let index_buffer = mesh.indices.as_ref().map(|idx| {
-            let bytes = padded_index_bytes(idx);
+            let bytes = index_bytes(idx);
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("indices"),
-                // A zero-size buffer is not allowed, hence the floor of one padded
-                // record. The length is already a multiple of the copy alignment.
+                // A zero-size buffer is not allowed, hence the floor of one u32.
                 size: bytes.len().max(wgpu::COPY_BUFFER_ALIGNMENT as usize) as u64,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.queue.write_buffer(&buf, 0, &bytes);
+            self.queue.write_buffer(&buf, 0, bytes);
             (buf, idx.len() as u32)
         });
 
         let line_buffer = (!mesh.edges.is_empty()).then(|| {
-            let bytes = padded_index_bytes(&mesh.edges);
+            let bytes = index_bytes(&mesh.edges);
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("edges"),
                 size: bytes.len() as u64,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.queue.write_buffer(&buf, 0, &bytes);
+            self.queue.write_buffer(&buf, 0, bytes);
             (buf, mesh.edges.len() as u32)
         });
 
@@ -1232,7 +1220,7 @@ impl Gfx {
         pass.set_vertex_buffer(1, m.color_buffer.slice(..));
         match &m.index_buffer {
             Some((buf, count)) => {
-                pass.set_index_buffer(buf.slice(..), wgpu::IndexFormat::Uint16);
+                pass.set_index_buffer(buf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..*count, 0, instances);
             }
             // No index buffer means the vertex list *is* the triangle list
@@ -1246,7 +1234,7 @@ impl Gfx {
         pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, m.color_buffer.slice(..));
         if let Some((buf, count)) = &m.line_buffer {
-            pass.set_index_buffer(buf.slice(..), wgpu::IndexFormat::Uint16);
+            pass.set_index_buffer(buf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..*count, 0, instances);
         }
     }
@@ -1429,24 +1417,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_odd_index_list_is_padded_to_the_copy_alignment() {
-        // What this guards is a validation error at upload time rather than a
-        // wrong picture, so the assertion is about byte lengths, not pixels: an odd
-        // entry count is 2 mod 4 bytes and wgpu refuses the copy.
-        assert_eq!(padded_index_bytes(&[0]).len(), 4, "one index needs 4 bytes");
-        let three = padded_index_bytes(&[0, 1, 2]);
-        assert_eq!(three.len(), 8, "three indices are 6 bytes, rounded up");
-        assert_eq!(&three[6..], &[0, 0], "and the pad is zeroes, not garbage");
-        assert_eq!(padded_index_bytes(&[]).len(), 0, "an empty list stays empty");
-
-        // The shape `import` actually produces for an oversized file: an odd
-        // 57 801-entry index buffer, which is what the probe used to crash on.
-        for count in [1usize, 3, 5, 57_801, 60_000] {
-            let idx: Vec<u16> = (0..count as u32).map(|i| i as u16).collect();
+    fn every_u32_index_list_satisfies_copy_alignment() {
+        assert_eq!(index_bytes(&[0]).len(), 4);
+        assert_eq!(index_bytes(&[0, 1, 2]).len(), 12);
+        assert_eq!(index_bytes(&[]).len(), 0);
+        for count in [1usize, 3, 5, 57_801, 72_600, 100_001] {
+            let idx: Vec<u32> = (0..count as u32).collect();
             assert_eq!(
-                padded_index_bytes(&idx).len() % wgpu::COPY_BUFFER_ALIGNMENT as usize,
+                index_bytes(&idx).len() % wgpu::COPY_BUFFER_ALIGNMENT as usize,
                 0,
-                "{count} indices are not aligned"
+                "{count} u32 indices are not aligned"
             );
         }
     }

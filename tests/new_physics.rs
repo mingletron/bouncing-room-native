@@ -224,3 +224,91 @@ fn a_restored_snapshot_replays_identically() {
     let second: Vec<Vec3> = world.bodies.iter().map(|b| b.pos).collect();
     assert_eq!(first, second, "the generator's state came back with the bodies");
 }
+
+#[test]
+fn every_faceted_hull_primitive_stops_rotating_and_settles() {
+    let tilt = Mat4::from_rotation_z(0.5) * Mat4::from_rotation_x(0.3);
+    for shape in [1usize, 2, 3, 4, 5, 6, 7, 8] {
+        let mut world = world_with_hull(shape);
+        let mut b = body(shape, 0.7, Vec3::new(0.0, 2.5, 0.0), tilt);
+        b.ang_vel = Vec3::new(1.0, 2.0, -1.5);
+        world.bodies.push(b);
+        run(&mut world, 15.0);
+        let settled = world.bodies[0];
+        assert!(
+            settled.vel.length() < 0.05 && settled.ang_vel.length() < 0.05,
+            "shape {shape} kept moving/rotating after 15 s: vel={:?}, ang_vel={:?}",
+            settled.vel,
+            settled.ang_vel
+        );
+    }
+}
+
+#[test]
+fn capsule_and_torus_fall_flat_instead_of_balancing_on_end() {
+    // Capsule (shape 2): started nearly vertical (slight tilt) -> must tip over
+    // so its local Y axis lies horizontal on the floor.
+    let mut cap_world = world_with_hull(2);
+    let slight_tilt = Mat4::from_rotation_z(0.15);
+    cap_world.bodies.push(body(2, 0.8, Vec3::new(0.0, 1.5, 0.0), slight_tilt));
+    run(&mut cap_world, 10.0);
+    let cap = cap_world.bodies[0];
+    let cap_axis_y = cap.rot.y_axis.truncate().dot(Vec3::Y).abs();
+    assert!(
+        cap_axis_y < 0.15,
+        "capsule stayed upright instead of lying on its side (|axis.y| = {cap_axis_y})"
+    );
+
+    // Torus (shape 3): started standing nearly upright on its thin rim -> must
+    // fall flat so its local Y (ring symmetry) axis points vertical.
+    let mut tor_world = world_with_hull(3);
+    let upright_rim = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2 - 0.15);
+    tor_world.bodies.push(body(3, 0.8, Vec3::new(0.0, 1.5, 0.0), upright_rim));
+    run(&mut tor_world, 10.0);
+    let tor = tor_world.bodies[0];
+    let tor_axis_y = tor.rot.y_axis.truncate().dot(Vec3::Y).abs();
+    assert!(
+        tor_axis_y > 0.95,
+        "torus stayed standing on edge instead of lying flat (|axis.y| = {tor_axis_y})"
+    );
+}
+
+#[test]
+fn a_pile_of_hulls_and_spheres_settles_without_perpetual_spin() {
+    // Classic default room (spheres)
+    let mut spheres = World::default();
+    spheres.set_seed(0x5EED_1234_ABCD_EF00);
+    for i in 0..14 {
+        spheres.record(i % 9, SpawnOpts::default());
+    }
+    spheres.settle();
+    run(&mut spheres, 25.0);
+    let spinning_spheres = spheres.bodies.iter().filter(|b| b.ang_vel.length() > 0.05).count();
+    assert_eq!(
+        spinning_spheres, 0,
+        "{spinning_spheres} default bodies still rotating after 25 s"
+    );
+
+    // Stacked faceted hulls
+    let mut hulls = World::default();
+    hulls.set_seed(0x5EED_1234_ABCD_EF00);
+    hulls.restitution = 0.45;
+    hulls.drag = 0.08;
+    hulls.wall_friction = 0.45;
+    hulls.pair_friction = 0.40;
+    hulls.spin_coupling = 0.7;
+    hulls.colliders = vec![None; 9];
+    for i in [1usize, 4, 5, 6, 7, 8] {
+        hulls.colliders[i] = Some(hull_for(i));
+    }
+    for i in 0..36 {
+        hulls.record(i % 9, SpawnOpts::default());
+    }
+    hulls.settle();
+    run(&mut hulls, 15.0);
+    let spinning_hulls = hulls.bodies.iter().filter(|b| b.ang_vel.length() > 0.1).count();
+    assert_eq!(
+        spinning_hulls, 0,
+        "{spinning_hulls} of 36 hulls still rotating after 15 s"
+    );
+}

@@ -87,14 +87,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hull::Hull;
 use crate::geom::{Mesh, Vertex};
 
-/// Largest vertex count a mesh can have and still be indexed with `u16`. The
-/// format's own ceiling is 65_536; the margin is so a truncated mesh plus its
-/// edge list cannot reach an out-of-range index.
-pub const MAX_VERTS: usize = 65_532;
+/// Largest vertex count a single imported mesh may upload. The renderer uses
+/// 32-bit index buffers (`u32`), so this is a GPU memory and frame-time guard
+/// rather than a 16-bit format ceiling: 1M vertices is ~28 MB of vertex/colour
+/// buffers, enough to import dense CAD/sculpt meshes whole while still bounding
+/// extreme scans via even face sampling.
+pub const MAX_VERTS: usize = 1_000_000;
 /// Most wireframe line segments an imported mesh contributes. This is a
 /// legibility and buffer-size bound, not a correctness limit: past a few tens of
 /// thousands of edges a wireframe is visual noise whatever the cap is.
@@ -201,7 +204,8 @@ fn which(name: &str) -> bool {
     })
 }
 
-/// Run a converter, killing it if it outlives [`MAX_CONVERT_SECONDS`].
+/// Run a converter, killing it if it outlives [`MAX_CONVERT_SECONDS`] or if
+/// `cancel` is raised by the caller (e.g. Clear all or window exit).
 ///
 /// `std::process` has no wait-with-timeout, so this polls `try_wait`; a 50 ms
 /// grain is invisible beside a Blender start-up. The tool's own output is dropped:
@@ -216,7 +220,11 @@ fn run_capped(
     program: &Path,
     args: &[std::ffi::OsString],
     envs: &[(&str, std::ffi::OsString)],
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("conversion cancelled".to_owned());
+    }
     let mut child = std::process::Command::new(program)
         .args(args)
         .envs(envs.iter().map(|(k, v)| (*k, v)))
@@ -235,6 +243,11 @@ fn run_capped(
                     .ok_or_else(|| format!("{} exited with {status}", program.display()))
             }
             Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("conversion cancelled".to_owned());
+                }
                 if started.elapsed() > budget {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -347,8 +360,12 @@ impl Drop for Scratch {
 /// Convert one of the unparseable formats into glTF bytes with whatever this
 /// machine has, trying [`recipes_for`] in order. And report which tool did it, so
 /// the import can say what happened to it.
-fn convert_to_gltf(path: &Path, ext: &str) -> Result<(Vec<u8>, String), ImportError> {
-    convert_with(path, ext, recipes_for(ext))
+fn convert_to_gltf(
+    path: &Path,
+    ext: &str,
+    cancel: &AtomicBool,
+) -> Result<(Vec<u8>, String), ImportError> {
+    convert_with(path, ext, recipes_for(ext), cancel)
 }
 
 /// The conversion, with the recipe list supplied by the caller.
@@ -376,6 +393,7 @@ fn convert_with(
     path: &Path,
     ext: &str,
     recipes: &[Recipe],
+    cancel: &AtomicBool,
 ) -> Result<(Vec<u8>, String), ImportError> {
     let source = stem(path);
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -473,9 +491,15 @@ fn convert_with(
         // it only half-reads the source, and would have Blender's truncated bytes read
         // back as its own result — geometry credited to the wrong tool.
         let _ = std::fs::remove_file(&out);
-        match run_capped(&program, &args, &envs) {
+        match run_capped(&program, &args, &envs, cancel) {
             Ok(()) => {}
             Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ImportError::Bad {
+                        source,
+                        reason: e,
+                    });
+                }
                 attempts.push(format!("{label}: {e}"));
                 continue;
             }
@@ -673,8 +697,32 @@ fn stem(path: &Path) -> String {
         .to_owned()
 }
 
+/// Options controlling how an imported mesh is oriented on arrival.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// Rotate from Z-up (common in CAD `.stl`/`.obj` exports) into this
+    /// renderer's Y-up convention via a -90° turn around X: `(x, y, z) -> (x, z, -y)`.
+    pub z_up: bool,
+}
+
 /// Read one file off disk. Dispatches on extension and nothing else.
 pub fn import_path(path: &Path) -> Result<Import, ImportError> {
+    import_path_with(path, ImportOptions::default(), &AtomicBool::new(false))
+}
+
+/// Like [`import_path`], but an external conversion stops promptly if `cancel`
+/// is set — killing and reaping the converter subprocess and cleaning up its
+/// temporary directory before returning.
+pub fn import_path_cancelable(path: &Path, cancel: &AtomicBool) -> Result<Import, ImportError> {
+    import_path_with(path, ImportOptions::default(), cancel)
+}
+
+/// Like [`import_path_cancelable`], with caller-supplied [`ImportOptions`].
+pub fn import_path_with(
+    path: &Path,
+    opts: ImportOptions,
+    cancel: &AtomicBool,
+) -> Result<Import, ImportError> {
     let source = stem(path);
     let Some(ext) = extension(path) else {
         return Err(ImportError::Unsupported {
@@ -714,8 +762,8 @@ pub fn import_path(path: &Path) -> Result<Import, ImportError> {
                 reason: "no such file".to_owned(),
             });
         }
-        let (bytes, tool) = convert_to_gltf(path, &ext)?;
-        let mut import = parse_gltf(&bytes, None, &source)?;
+        let (bytes, tool) = convert_to_gltf(path, &ext, cancel)?;
+        let mut import = parse_gltf_with(&bytes, None, &source, opts)?;
         // Stated up front because it is the thing a user is most likely to be
         // surprised by: a round trip through a converter is a re-export, and the
         // converter decides units, up-axis and what survives of a material.
@@ -753,21 +801,21 @@ pub fn import_path(path: &Path) -> Result<Import, ImportError> {
                 path: path.display().to_string(),
                 reason: e.to_string(),
             })?;
-            parse_obj(&text, &source)
+            parse_obj_with(&text, &source, opts)
         }
         "stl" => {
             let bytes = std::fs::read(path).map_err(|e| ImportError::Io {
                 path: path.display().to_string(),
                 reason: e.to_string(),
             })?;
-            parse_stl(&bytes, &source)
+            parse_stl_with(&bytes, &source, opts)
         }
         "gltf" | "glb" => {
             let bytes = std::fs::read(path).map_err(|e| ImportError::Io {
                 path: path.display().to_string(),
                 reason: e.to_string(),
             })?;
-            parse_gltf(&bytes, path.parent(), &source)
+            parse_gltf_with(&bytes, path.parent(), &source, opts)
         }
         other => Err(ImportError::Unsupported {
             extension: other.to_owned(),
@@ -886,6 +934,15 @@ pub fn parse_gltf(
     bytes: &[u8],
     dir: Option<&Path>,
     source: &str,
+) -> Result<Import, ImportError> {
+    parse_gltf_with(bytes, dir, source, ImportOptions::default())
+}
+
+pub fn parse_gltf_with(
+    bytes: &[u8],
+    dir: Option<&Path>,
+    source: &str,
+    opts: ImportOptions,
 ) -> Result<Import, ImportError> {
     let bad = |reason: String| ImportError::Bad {
         source: source.to_owned(),
@@ -1033,10 +1090,11 @@ pub fn parse_gltf(
     if !glosses.is_empty() {
         raw.gloss = Some(glosses.iter().sum::<f32>() / glosses.len() as f32);
     }
-    let mut import = finish(raw, source)?;
+    let mut import = finish_with_options(raw, source, opts)?;
     if textured > 0 {
         import.notes.push(format!(
-            "{textured} textured material(s) kept their base colour only — this renderer has no              texture coordinates"
+            "{textured} textured material(s) kept their base colour only — this renderer has no \
+             texture coordinates"
         ));
     }
     if skipped_modes > 0 {
@@ -1057,6 +1115,14 @@ pub fn parse_gltf(
 /// into a single mesh (rule 1), so a `usemtl` change never splits the object into
 /// bodies that would then collide independently of each other.
 pub fn parse_obj(text: &str, source: &str) -> Result<Import, ImportError> {
+    parse_obj_with(text, source, ImportOptions::default())
+}
+
+pub fn parse_obj_with(
+    text: &str,
+    source: &str,
+    opts: ImportOptions,
+) -> Result<Import, ImportError> {
     // `single_index` makes one corner index address position, normal and texcoord
     // at once, which is what lets this function ignore tobj's parallel index
     // arrays entirely. `triangulate` fans polygons of any arity into triangles,
@@ -1111,7 +1177,7 @@ pub fn parse_obj(text: &str, source: &str) -> Result<Import, ImportError> {
         }
         raw.tri.extend(mesh.indices.iter().map(|i| base + *i));
     }
-    finish(raw, source)
+    finish_with_options(raw, source, opts)
 }
 
 fn muffle_obj_error(error: tobj::LoadError, source: &str) -> ImportError {
@@ -1131,9 +1197,17 @@ fn muffle_obj_error(error: tobj::LoadError, source: &str) -> ImportError {
 /// which is why it welds down by roughly three times — and why welding is worth
 /// doing here rather than at the caller.
 pub fn parse_stl(bytes: &[u8], source: &str) -> Result<Import, ImportError> {
+    parse_stl_with(bytes, source, ImportOptions::default())
+}
+
+pub fn parse_stl_with(
+    bytes: &[u8],
+    source: &str,
+    opts: ImportOptions,
+) -> Result<Import, ImportError> {
     match stl_encoding(bytes) {
-        StlEncoding::Binary { triangles } => parse_stl_binary(bytes, triangles, source),
-        StlEncoding::Ascii => parse_stl_ascii(bytes, source),
+        StlEncoding::Binary { triangles } => parse_stl_binary(bytes, triangles, source, opts),
+        StlEncoding::Ascii => parse_stl_ascii(bytes, source, opts),
         StlEncoding::Unknown => Err(ImportError::Bad {
             source: source.to_owned(),
             reason: "neither a binary STL header nor an ASCII `solid`".to_owned(),
@@ -1202,7 +1276,12 @@ fn first_facet_plausible(bytes: &[u8]) -> bool {
     })
 }
 
-fn parse_stl_binary(bytes: &[u8], triangles: usize, source: &str) -> Result<Import, ImportError> {
+fn parse_stl_binary(
+    bytes: &[u8],
+    triangles: usize,
+    source: &str,
+    opts: ImportOptions,
+) -> Result<Import, ImportError> {
     let mut raw = Raw::default();
     for t in 0..triangles {
         let at = 80 + 4 + t * 50;
@@ -1221,10 +1300,14 @@ fn parse_stl_binary(bytes: &[u8], triangles: usize, source: &str) -> Result<Impo
         }
         raw.push_tri(corners, Some([normal, normal, normal]));
     }
-    finish(raw, source)
+    finish_with_options(raw, source, opts)
 }
 
-fn parse_stl_ascii(bytes: &[u8], source: &str) -> Result<Import, ImportError> {
+fn parse_stl_ascii(
+    bytes: &[u8],
+    source: &str,
+    opts: ImportOptions,
+) -> Result<Import, ImportError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ImportError::Bad {
         source: source.to_owned(),
         reason: "ascii STL is not valid UTF-8".to_owned(),
@@ -1285,7 +1368,7 @@ fn parse_stl_ascii(bytes: &[u8], source: &str) -> Result<Import, ImportError> {
             skipped += 1;
         }
     }
-    let mut import = finish(raw, source)?;
+    let mut import = finish_with_options(raw, source, opts)?;
     if skipped > 0 {
         import.notes.push(format!(
             "{skipped} malformed facet(s) skipped — the STL text is not well formed"
@@ -1298,16 +1381,49 @@ fn parse_stl_ascii(bytes: &[u8], source: &str) -> Result<Import, ImportError> {
 // The format-agnostic part: rules 2, 3 and 4
 // --------------------------------------------------------------------------------------
 
+/// Rotate a vector from Z-up into Y-up (-90° around X). Preserves handedness
+/// and triangle winding (`det = +1`).
+fn z_up_to_y_up(v: [f32; 3]) -> [f32; 3] {
+    [v[0], v[2], -v[1]]
+}
+
 /// Take a triangle soup in whatever units it arrived in and produce a mesh this
-/// renderer can draw: finite, unit-bounding-radius, welded, inside the 16-bit
-/// index budget, with normals and wireframe edges.
+/// renderer can draw: finite, unit-bounding-radius, welded, inside the vertex
+/// budget, with normals and wireframe edges.
+#[cfg(test)]
 fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
+    finish_with_budget(raw, source, ImportOptions::default(), MAX_VERTS)
+}
+
+fn finish_with_options(
+    raw: Raw,
+    source: &str,
+    opts: ImportOptions,
+) -> Result<Import, ImportError> {
+    finish_with_budget(raw, source, opts, MAX_VERTS)
+}
+
+fn finish_with_budget(
+    mut raw: Raw,
+    source: &str,
+    opts: ImportOptions,
+    max_verts: usize,
+) -> Result<Import, ImportError> {
     if raw.is_empty() {
         return Err(ImportError::Empty {
             source: source.to_owned(),
         });
     }
     let mut notes = Vec::new();
+    if opts.z_up {
+        for p in &mut raw.pos {
+            *p = z_up_to_y_up(*p);
+        }
+        for n in &mut raw.nrm {
+            *n = z_up_to_y_up(*n);
+        }
+        notes.push("rotated Z-up to Y-up".to_owned());
+    }
     let triangles = raw.tri.len() / 3;
 
     // Rule 2, in f64: a mesh authored a kilometre across and one authored at 2 mm
@@ -1386,24 +1502,32 @@ fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
     // boundary, and welding across it would smear one colour into the other.
     let colored = !raw.col.is_empty() && raw.col.len() == raw.pos.len();
     let mut welded_colors: Vec<[u8; 4]> = Vec::new();
-    let mut keys: HashMap<([i64; 3], [i64; 3], [u8; 4]), u16> = HashMap::new();
-    let mut indices: Vec<u16> = Vec::with_capacity(raw.tri.len());
+    let mut keys: HashMap<([i64; 3], [i64; 3], [u8; 4]), u32> = HashMap::new();
+    let mut indices: Vec<u32> = Vec::with_capacity(raw.tri.len());
     let mut dropped_degenerate = 0usize;
     let mut rebuilt_normals = 0usize;
     let stragglers = raw.tri.len() % 3;
 
-    // The budget is the renderer's, not the file's: `Mesh::indices` is a `Vec<u16>`
-    // and `Gfx::upload_mesh` writes 16-bit index buffers. An over-budget mesh is
-    // *sampled* rather than cut. Cutting the tail keeps the first slice of the
-    // triangle order, which for anything written coherently — a grid, a swept
-    // surface, a subdivided sphere — leaves half a model, and worse, leaves the
-    // centre of its bounding sphere empty: the collider is the whole object while
-    // the picture is only part of it. Striding through the file instead spreads the
-    // loss evenly, so the mesh that arrives is a see-through version of all of it.
+    // The budget guards GPU memory and frame time for extreme scans. An
+    // over-budget mesh is *sampled* rather than cut from the tail so the whole
+    // object remains represented across space.
     //
-    // Welding can only ever reduce the vertex count, never raise it, so sizing the
-    // stride from the *corner* count cannot overshoot the budget.
-    let stride = raw.pos.len().div_ceil(MAX_VERTS).max(1);
+    // When every vertex brings a supplied normal, welding can only merge slots,
+    // so `raw.pos.len()` is a strict upper bound on the welded vertex count.
+    // When any normal is missing and has to be rebuilt per face, a shared vertex
+    // can split across its adjacent faces — up to `raw.tri.len()` corners — so
+    // the stride must be sized from `raw.tri.len()` instead to sample evenly
+    // rather than tail-cutting once the budget fills.
+    let has_missing_normals = raw
+        .nrm
+        .iter()
+        .any(|n| normal_length(*n) <= f32::EPSILON);
+    let worst_verts = if has_missing_normals {
+        raw.tri.len()
+    } else {
+        raw.pos.len()
+    };
+    let stride = worst_verts.div_ceil(max_verts).max(1);
     let mut sampled_out = 0usize;
     let mut considered_corners = 0usize;
 
@@ -1415,10 +1539,10 @@ fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
             sampled_out += 1;
             continue;
         }
-        if welded.len() + 3 > MAX_VERTS {
+        if welded.len() + 3 > max_verts {
             // A face can add at most three new corners. With the stride above this
             // should not be reachable; it stays as the net that keeps an
-            // out-of-range index impossible even if the two rules drift apart.
+            // over-budget mesh impossible even if the two rules drift apart.
             sampled_out += 1;
             continue;
         }
@@ -1471,7 +1595,7 @@ fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
             dropped_degenerate += 1;
             continue;
         }
-        let mut corner_idx = [0u16; 3];
+        let mut corner_idx = [0u32; 3];
         let mut rebuilt_here = false;
         for c in 0..3 {
             rebuilt_here |= normal_length(supplied[c]) <= f32::EPSILON;
@@ -1484,7 +1608,7 @@ fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
             corner_idx[c] = match keys.get(&key) {
                 Some(existing) => *existing,
                 None => {
-                    let fresh = welded.len() as u16;
+                    let fresh = welded.len() as u32;
                     welded.push(Vertex {
                         position: face[c],
                         normal: n,
@@ -1519,10 +1643,15 @@ fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
         });
     }
     if sampled_out > 0 {
+        let rate = if stride > 1 {
+            format!("kept 1 face in {stride}, so ")
+        } else {
+            String::new()
+        };
         notes.push(format!(
-            "this renderer indexes with u16: 1 face in {stride} was sampled out, so \
-             {sampled_out} of {triangles} faces are not drawn and the mesh arrived as \
-             {} vertices / {} faces — decimate the source for a complete object",
+            "vertex budget ({max_verts}): {rate}{sampled_out} of {triangles} faces were \
+             sampled out and the mesh arrived as {} vertices / {} faces — decimate the \
+             source for a complete object",
             welded.len(),
             indices.len() / 3
         ));
@@ -1551,12 +1680,12 @@ fn finish(raw: Raw, source: &str) -> Result<Import, ImportError> {
 
     // Rule 4: wireframe edges. Each triangle contributes its outline; a HashSet of
     // (low, high) pairs means an edge shared by two faces is drawn once.
-    let mut edges: Vec<u16> = Vec::new();
-    let mut seen_edges: HashSet<(u16, u16)> = HashSet::new();
+    let mut edges: Vec<u32> = Vec::new();
+    let mut seen_edges: HashSet<(u32, u32)> = HashSet::new();
     let mut capped = false;
     for f in indices.chunks(3) {
         for k in 0..3 {
-            let (a, b) = (f[k] as u16, f[(k + 1) % 3] as u16);
+            let (a, b) = (f[k], f[(k + 1) % 3]);
             let pair = if a < b { (a, b) } else { (b, a) };
             if seen_edges.insert(pair) {
                 if edges.len() / 2 >= MAX_EDGE_PAIRS {
@@ -2069,10 +2198,20 @@ f 1 4 6
                 Some([[0.0, 0.0, 1.0]; 3]),
             );
         }
-        let import = finish(raw, "big").expect("a huge mesh still imports");
+        // First, with the default 32-bit index budget, all 90 000 vertices arrive whole.
+        let whole = finish(raw.clone(), "big").expect("90k vertices fit in u32");
+        assert_eq!(whole.mesh.triangle_count(), 30_000);
+        assert_eq!(whole.dropped_triangles, 0);
+        assert!(whole.mesh.vertex_count() > 65_536, "exercises u32 indices past 16-bit");
+        assert_import_is_sane(&whole);
+
+        // And past a tighter budget, stride sampling spreads the loss across both halves.
+        let budget = 65_532;
+        let import = finish_with_budget(raw, "big", ImportOptions::default(), budget)
+            .expect("an over-budget mesh still imports");
         assert!(
-            import.mesh.vertex_count() <= MAX_VERTS,
-            "{} vertices over the u16 budget",
+            import.mesh.vertex_count() <= budget,
+            "{} vertices over the budget",
             import.mesh.vertex_count()
         );
         assert!(
@@ -2091,7 +2230,7 @@ f 1 4 6
             import
                 .notes
                 .iter()
-                .any(|n| n.contains("sampled out") && n.contains("u16")),
+                .any(|n| n.contains("sampled out") && n.contains("vertex budget")),
             "notes: {:?}",
             import.notes
         );
@@ -2508,7 +2647,7 @@ for name, op in [
             return;
         }
         let fbx = dir.join("cube.fbx");
-        let (bytes, tool) = convert_with(&fbx, "fbx", &[Recipe::Assimp])
+        let (bytes, tool) = convert_with(&fbx, "fbx", &[Recipe::Assimp], &AtomicBool::new(false))
             .unwrap_or_else(|e| panic!("assimp is installed, so it should read {fbx:?}: {e}"));
         assert_eq!(
             tool, "assimp",
@@ -2531,5 +2670,120 @@ for name, op in [
         assert_eq!(from_file.source, "cube");
         assert_import_is_sane(&from_file);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_indexed_mesh_without_normals_that_expands_past_the_budget_is_sampled_not_tail_cut() {
+        // 40 000 triangles sharing 20 002 vertices, with no normals supplied: every
+        // face gets its own flat normal, so welding expands past MAX_VERTS even
+        // though raw.pos.len() is well below it. Sizing the stride from tri.len()
+        // spreads the sampling across the whole span instead of tail-cutting.
+        let mut raw = Raw::default();
+        let rows = 200u32;
+        let cols = 100u32;
+        for r in 0..=rows {
+            for c in 0..=cols {
+                let x = c as f32 * 0.1;
+                let z = r as f32 * 0.1;
+                let y = ((r * 3 + c * 5) % 7) as f32 * 0.05;
+                raw.pos.push([x, y, z]);
+                raw.nrm.push([0.0; 3]);
+            }
+        }
+        let stride_row = cols + 1;
+        for r in 0..rows {
+            for c in 0..cols {
+                let a = r * stride_row + c;
+                let b = a + 1;
+                let d = a + stride_row;
+                let e = d + 1;
+                raw.tri.extend_from_slice(&[a, b, d, b, e, d]);
+            }
+        }
+        let budget = 65_532;
+        assert!(raw.pos.len() < budget);
+        assert!(raw.tri.len() > budget);
+        let import = finish_with_budget(raw, "grid", ImportOptions::default(), budget)
+            .expect("mesh should sample and import");
+        assert!(import.dropped_triangles > 0);
+        assert!(
+            import
+                .notes
+                .iter()
+                .any(|n| n.contains("kept 1 face in 2") && n.contains("sampled out")),
+            "notes: {:?}",
+            import.notes
+        );
+        let z_range = import.mesh.vertices.iter().fold(
+            (f32::MAX, f32::MIN),
+            |(lo, hi), v| (lo.min(v.position[2]), hi.max(v.position[2])),
+        );
+        assert!(
+            z_range.1 - z_range.0 > 1.2,
+            "only {:.3} of z survived — mesh was tail-cut",
+            z_range.1 - z_range.0
+        );
+        assert_import_is_sane(&import);
+    }
+
+    #[test]
+    fn z_up_option_rotates_positions_and_normals_into_y_up() {
+        // A tall spike along +Z with normal pointing +Z.
+        let obj = "\
+v -0.2 -0.2 0
+v  0.2 -0.2 0
+v  0.0  0.2 0
+v  0.0  0.0 4
+f 1 2 4
+f 2 3 4
+f 3 1 4
+f 1 3 2
+";
+        let y_up = parse_obj_with(obj, "cad", ImportOptions { z_up: false }).expect("y-up");
+        let z_up = parse_obj_with(obj, "cad", ImportOptions { z_up: true }).expect("z-up");
+        let span = |m: &Mesh, axis: usize| -> f32 {
+            let (lo, hi) = m
+                .vertices
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), v| {
+                    (a.min(v.position[axis]), b.max(v.position[axis]))
+                });
+            hi - lo
+        };
+        // Unrotated: longest along Z (axis 2).
+        assert!(span(&y_up.mesh, 2) > span(&y_up.mesh, 1) * 3.0);
+        // Rotated: longest along Y (axis 1), and reports the rotation in notes.
+        assert!(span(&z_up.mesh, 1) > span(&z_up.mesh, 2) * 3.0);
+        assert!(z_up.notes.iter().any(|n| n.contains("Z-up to Y-up")));
+        assert_import_is_sane(&z_up);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_converter_is_stopped_promptly() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let res = run_capped(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 30".into()],
+            &[],
+            &cancel,
+        );
+        killer.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(res.is_err(), "cancelled child must return Err");
+        assert!(
+            res.unwrap_err().contains("cancelled"),
+            "cancellation error should say cancelled"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "cancellation took {elapsed:?} instead of stopping promptly"
+        );
     }
 }

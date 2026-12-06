@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -66,10 +67,11 @@ const MAX_QUEUED_STEPS: u32 = 8;
 /// smaller, in proportion, so that a few thousand of them still fit in a room
 /// sized for a few dozen.
 const CROWD_START: usize = 60;
-/// The built-in primitives that are convex and faceted — cube, cone, cylinder,
-/// icosahedron, tetrahedron, octahedron — and so can collide as hulls when
-/// asked. The sphere and capsule are round, and the torus is not convex.
-const HULL_PRIMITIVES: [usize; 6] = [1, 4, 5, 6, 7, 8];
+/// Every non-sphere built-in primitive — cube, capsule, torus, cone, cylinder,
+/// icosahedron, tetrahedron, octahedron — collides as its convex hull so shapes
+/// land flat on their faces/sides rather than freezing tilted as spheres.
+/// Only the sphere (0) stays on the exact analytic sphere path.
+const HULL_PRIMITIVES: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 /// Rewind keeps at most this many frames...
 const HISTORY_MAX_FRAMES: usize = 900;
 /// ...and at most this much memory, whichever runs out first. A room of four
@@ -105,6 +107,111 @@ const IMPORT_PALETTE: [[f32; 3]; 4] = [
     [0.36, 0.78, 0.6],
     [0.66, 0.42, 0.85],
 ];
+/// One-click room presets: tuning, body count and display toggles that show off
+/// distinct physical regimes.
+#[derive(Copy, Clone, Debug)]
+struct ScenePreset {
+    name: &'static str,
+    hint: &'static str,
+    count: usize,
+    gravity: f32,
+    restitution: f32,
+    drag: f32,
+    wall_friction: f32,
+    pair_friction: f32,
+    spin_coupling: f32,
+    primitive_hulls: bool,
+    trails: bool,
+    kick: Option<f32>,
+}
+
+const SCENE_PRESETS: &[ScenePreset] = &[
+    ScenePreset {
+        name: "Classic",
+        hint: "the opening room: 14 primitives, balanced gravity and bounce",
+        count: INITIAL_COUNT,
+        gravity: sim::GRAVITY,
+        restitution: sim::RESTITUTION,
+        drag: sim::DRAG,
+        wall_friction: sim::WALL_FRICTION,
+        pair_friction: sim::PAIR_FRICTION,
+        spin_coupling: sim::SPIN_COUPLING,
+        primitive_hulls: true,
+        trails: false,
+        kick: None,
+    },
+    ScenePreset {
+        name: "Zero-G",
+        hint: "weightless billiard room with elastic rebounds and trails",
+        count: 24,
+        gravity: 0.0,
+        restitution: 0.98,
+        drag: 0.005,
+        wall_friction: 0.02,
+        pair_friction: 0.02,
+        spin_coupling: 0.2,
+        primitive_hulls: true,
+        trails: true,
+        kick: Some(7.0),
+    },
+    ScenePreset {
+        name: "Ice Rink",
+        hint: "zero wall/body grip and zero spin coupling — pure sliding",
+        count: 30,
+        gravity: sim::GRAVITY,
+        restitution: 0.72,
+        drag: 0.01,
+        wall_friction: 0.0,
+        pair_friction: 0.0,
+        spin_coupling: 0.0,
+        primitive_hulls: true,
+        trails: false,
+        kick: None,
+    },
+    ScenePreset {
+        name: "Faceted Stack",
+        hint: "high-grip faceted hulls that land flat and pile up",
+        count: 36,
+        gravity: sim::GRAVITY,
+        restitution: 0.45,
+        drag: 0.08,
+        wall_friction: 0.45,
+        pair_friction: 0.40,
+        spin_coupling: 0.7,
+        primitive_hulls: true,
+        trails: false,
+        kick: None,
+    },
+    ScenePreset {
+        name: "Avalanche",
+        hint: "800 small pebbles pouring across the floor",
+        count: 800,
+        gravity: -24.0,
+        restitution: 0.55,
+        drag: 0.04,
+        wall_friction: 0.28,
+        pair_friction: 0.25,
+        spin_coupling: 0.55,
+        primitive_hulls: false,
+        trails: false,
+        kick: None,
+    },
+    ScenePreset {
+        name: "Moon",
+        hint: "low gravity, lively bounce, long arcs with trails",
+        count: 20,
+        gravity: -3.5,
+        restitution: 0.94,
+        drag: 0.01,
+        wall_friction: 0.10,
+        pair_friction: 0.10,
+        spin_coupling: 0.35,
+        primitive_hulls: true,
+        trails: true,
+        kick: None,
+    },
+];
+
 /// The collision radius factor for an import. Every built-in primitive has a
 /// tuned factor below 1 because its mesh does not fill its bounding sphere; an
 /// import is normalised *to* that sphere (rule 2 of [`import`]), so 1.0 is not an
@@ -150,6 +257,8 @@ struct Settings {
     /// seconds stops being mentioned after the first frame, and a count appended to the
     /// note reads as part of some other file's result.
     import_converting: Option<(String, usize)>,
+    /// Rotate incoming files from Z-up (CAD convention) into Y-up on import.
+    import_z_up: bool,
     /// The file being dragged over the window right now, if any: the affordance
     /// that says a drop will import rather than do nothing.
     hovered_file: Option<String>,
@@ -165,6 +274,8 @@ struct Settings {
     /// Master volume, 0..1, applied in the mixer on the audio thread — the headroom
     /// division happens after it, so turning it up cannot clip.
     volume: f32,
+    /// Pitch ladder + material timbre used when synthesising hits.
+    sound_profile: audio::SoundProfile,
     /// Why this machine has no output stream, in the words the panel shows: set once,
     /// when the one attempt to open a device fails, rather than asked again each frame.
     audio_note: Option<String>,
@@ -254,6 +365,14 @@ enum Clip {
     Saving(JoinHandle<Result<(), String>>, PathBuf),
 }
 
+/// One external conversion running on a worker thread.
+struct Converting {
+    name: String,
+    receiver: mpsc::Receiver<Result<Import, String>>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
 /// Everything that only exists once there is a window and a device. It is one
 /// struct so that a lost or outdated surface can be torn down and rebuilt
 /// without half the fields lingering.
@@ -313,13 +432,17 @@ pub struct App {
     /// panel lie about when something arrived. Each entry carries the file's name with
     /// its receiver, because a failure has to say which file failed and the panel has to
     /// say what is running now.
-    converting: Vec<(String, mpsc::Receiver<Result<Import, String>>)>,
+    converting: Vec<Converting>,
     /// The output stream, once there is one to have. `None` until the first frame that
     /// has a window and wants sound — so a headless run, a test and `--mute` never touch
     /// the audio system at all — and `Err(reason)` on a machine with no usable device,
     /// which the panel states in words instead of panicking: containers, remote sessions
     /// and boxes with no output hardware all land here, and the room does not care.
     audio: Option<Result<Audio, String>>,
+    /// Hits turned away by the audio ceiling, accumulated over the readout window and
+    /// latched on the same 0.25 s cadence as `readout` so the panel line stays legible.
+    audio_dropped_accum: usize,
+    audio_dropped: usize,
     effects: Effects,
     history: History,
     grab: Option<Grab>,
@@ -380,8 +503,8 @@ bouncing-room [options]
   --help, -h      this text
 
 Keys: space pause · k kick · r reset · w wireframe · . step · h hud · f fullscreen
-· c recenters · x clear all · , step back · o open a file · v record a clip ·
-s collision sound.
+· c recenters · x clear all · , step back · o open a file · p screenshot · v record
+a clip · s collision sound.
 Drag to orbit, scroll to zoom, right-drag to pan. Click a body to hold it and
 let go to throw it.";
 
@@ -443,12 +566,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 impl App {
     fn new() -> Self {
+        let shapes = geom::all_primitives();
         let mut world = World::default();
         // The browser build used `Math.random`; the port's world carries its own
         // fixed seed, so the same run looks the same twice unless told otherwise.
         // That seed is now a control rather than a constant: it is applied here
         // and re-applied on every reset, and the HUD lets you edit it.
         world.set_seed(DEFAULT_SEED);
+        Self::set_primitive_hulls(&mut world, &shapes, true);
         for i in 0..INITIAL_COUNT {
             world.record(i % geom::PRIMITIVE_NAMES.len(), SpawnOpts::default());
         }
@@ -477,18 +602,20 @@ impl App {
                 import_draft: String::new(),
                 import_note: String::new(),
                 import_converting: None,
+                import_z_up: false,
                 hovered_file: None,
                 shadows: true,
                 trails: false,
                 sparks: true,
                 sound: true,
                 volume: 0.7,
+                sound_profile: audio::SoundProfile::default(),
                 audio_note: None,
-                primitive_hulls: false,
+                primitive_hulls: true,
                 record_note: String::new(),
             },
             world,
-            shapes: geom::all_primitives(),
+            shapes,
             camera: OrbitCamera::default(),
             accent_t: 0.0,
             step_requests: 0,
@@ -496,6 +623,8 @@ impl App {
             pending: Vec::new(),
             converting: Vec::new(),
             audio: None,
+            audio_dropped_accum: 0,
+            audio_dropped: 0,
             effects: Effects::default(),
             history: History::default(),
             grab: None,
@@ -714,6 +843,112 @@ impl App {
         }
     }
 
+    /// Apply one of [`SCENE_PRESETS`] to the world and settings, rebuilding the
+    /// generated bodies from the current seed.
+    fn apply_preset(
+        settings: &mut Settings,
+        world: &mut World,
+        shapes: &[ShapeDef],
+        index: usize,
+    ) {
+        let Some(preset) = SCENE_PRESETS.get(index) else {
+            return;
+        };
+        world.gravity = preset.gravity;
+        world.restitution = preset.restitution;
+        world.drag = preset.drag;
+        world.wall_friction = preset.wall_friction;
+        world.pair_friction = preset.pair_friction;
+        world.spin_coupling = preset.spin_coupling;
+        world.collide = true;
+        settings.count = preset.count;
+        settings.primitive_hulls = preset.primitive_hulls;
+        settings.trails = preset.trails;
+        Self::set_primitive_hulls(world, shapes, preset.primitive_hulls);
+        Self::reset(settings, world);
+        if let Some(kick) = preset.kick {
+            world.kick(kick);
+        }
+    }
+
+    /// Spawn one upright body of an already-registered imported shape.
+    fn spawn_import_body(settings: &Settings, world: &mut World, shape_index: usize, nth: usize) {
+        let scale = settings.spawn_size;
+        let radius = scale * IMPORT_RADIUS_FACTOR;
+        let (hx, hy, hz) = (sim::ROOM_HALF_X, sim::ROOM_HALF_Y, sim::ROOM_HALF_Z);
+        let angle = nth as f32 * 2.399_963_3;
+        let reach = (0.8 + 0.4 * nth as f32).min((hx - radius).max(0.0));
+        let pos = glam::Vec3::new(
+            (reach * angle.cos()).clamp(-(hx - radius), hx - radius),
+            (hy - radius - 0.2).max(radius),
+            (reach * angle.sin()).clamp(-(hz - radius), hz - radius),
+        );
+        world.bodies.push(sim::Body {
+            shape: shape_index,
+            scale,
+            radius,
+            mass: scale * scale * scale * 4.0 + 0.2,
+            pos,
+            vel: glam::Vec3::ZERO,
+            rot: glam::Mat4::IDENTITY,
+            ang_vel: glam::Vec3::ZERO,
+        });
+        world.settle();
+    }
+
+    /// Remove a single imported shape and every body/impact referencing it,
+    /// compacting the per-shape tables so every index stays aligned.
+    fn remove_import(
+        settings: &mut Settings,
+        world: &mut World,
+        shapes: &mut Vec<ShapeDef>,
+        shape_mesh: &mut Vec<usize>,
+        imports: &mut Vec<ImportedShape>,
+        shape_index: usize,
+    ) -> bool {
+        let keep = geom::PRIMITIVE_NAMES.len();
+        if shape_index < keep || shape_index >= shapes.len() {
+            return false;
+        }
+        let Some(pos) = imports.iter().position(|i| i.shape_index == shape_index) else {
+            return false;
+        };
+        let removed = imports.remove(pos);
+        for imp in imports.iter_mut() {
+            if imp.shape_index > shape_index {
+                imp.shape_index -= 1;
+            }
+        }
+        world.bodies.retain_mut(|b| {
+            if b.shape == shape_index {
+                return false;
+            }
+            if b.shape > shape_index {
+                b.shape -= 1;
+            }
+            true
+        });
+        world.impacts.retain_mut(|hit| {
+            if hit.shape == shape_index {
+                return false;
+            }
+            if hit.shape > shape_index {
+                hit.shape -= 1;
+            }
+            true
+        });
+        shapes.remove(shape_index);
+        shape_mesh.remove(shape_index);
+        world.colors.remove(shape_index);
+        if shape_index < world.colliders.len() {
+            world.colliders.remove(shape_index);
+        }
+        debug_assert_eq!(shapes.len(), shape_mesh.len());
+        debug_assert_eq!(shapes.len(), world.colors.len());
+        settings.import_note = format!("removed {}", removed.source);
+        true
+    }
+
     /// Empty the room of every body, generated and imported alike, and release the
     /// imported shapes from the three per-shape lists that `Body::shape` indexes.
     ///
@@ -764,24 +999,29 @@ impl App {
     /// every `ImportError` variant prints a stem or a path, and a caller that wrapped
     /// them in the path too read "…/scene.blend: scene: cannot convert .blend: …" in a
     /// panel 360 px wide.
-    fn take_finished(
-        converting: &mut Vec<(String, mpsc::Receiver<Result<Import, String>>)>,
-    ) -> Vec<Result<Import, String>> {
+    fn take_finished(converting: &mut Vec<Converting>) -> Vec<Result<Import, String>> {
         let mut finished = Vec::new();
-        converting.retain_mut(|(name, receiver)| match receiver.try_recv() {
+        converting.retain_mut(|item| match item.receiver.try_recv() {
             Ok(result) => {
+                if let Some(worker) = item.worker.take() {
+                    let _ = worker.join();
+                }
                 finished.push(result);
                 false
             }
             Err(mpsc::TryRecvError::Empty) => true,
             Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(worker) = item.worker.take() {
+                    let _ = worker.join();
+                }
                 // The only answer of the three that has no way to name its file: every
                 // `ImportError` variant already prints a stem or a path, so the caller
                 // that shows this must not add one — a panel 360 px wide would read
                 // "/Users/me/m/scene.blend: scene: cannot convert .blend: …". This one
                 // names itself here, where the name is actually missing.
                 finished.push(Err(format!(
-                    "{name}: the conversion thread ended without an answer"
+                    "{}: the conversion thread ended without an answer",
+                    item.name
                 )));
                 false
             }
@@ -798,8 +1038,9 @@ impl App {
         gpu: &mut Gpu,
         imports: &mut Vec<ImportedShape>,
         path: &Path,
+        opts: import::ImportOptions,
     ) {
-        match import::import_path(path) {
+        match import::import_path_with(path, opts, &AtomicBool::new(false)) {
             Ok(import) => Self::add_import(settings, world, shapes, gpu, imports, import),
             Err(e) => {
                 // Shown rather than logged: the panel is where the path was typed,
@@ -864,36 +1105,7 @@ impl App {
             shape_index,
             triangles,
         });
-
-        let scale = settings.spawn_size;
-        let radius = scale * IMPORT_RADIUS_FACTOR;
-        let (hx, hy, hz) = (sim::ROOM_HALF_X, sim::ROOM_HALF_Y, sim::ROOM_HALF_Z);
-        // Upright, at rest, above the pile. `World::spawn` is deliberately not
-        // used: it randomises orientation and velocity, and an imported object's
-        // modelled up-axis is information the file supplied that the room has no
-        // business discarding. The golden-angle offset stops repeated imports from
-        // landing on top of each other without needing a source of randomness.
-        let angle = nth as f32 * 2.399_963_3;
-        let reach = (0.8 + 0.4 * nth as f32).min((hx - radius).max(0.0));
-        let pos = glam::Vec3::new(
-            (reach * angle.cos()).clamp(-(hx - radius), hx - radius),
-            (hy - radius - 0.2).max(radius),
-            (reach * angle.sin()).clamp(-(hz - radius), hz - radius),
-        );
-        world.bodies.push(sim::Body {
-            shape: shape_index,
-            scale,
-            radius,
-            // The same rule `World::spawn` uses — mass follows volume — restated
-            // here rather than called, because an import's volume is its bounding
-            // sphere and its placement is not random.
-            mass: scale * scale * scale * 4.0 + 0.2,
-            pos,
-            vel: glam::Vec3::ZERO,
-            rot: glam::Mat4::IDENTITY,
-            ang_vel: glam::Vec3::ZERO,
-        });
-        world.settle();
+        Self::spawn_import_body(settings, world, shape_index, nth);
 
         // The counts and every repair the reader made, in the panel. A mesh that
         // was cut down or had its normals rebuilt has to say so where the user can
@@ -1084,6 +1296,27 @@ impl ApplicationHandler for App {
         // the mixer, and cpal 0.15 offers no shutdown — only pause. Pausing is what
         // shows the callback has stopped before anything it could reach is gone;
         // dropping the handle straight after is what releases the device.
+        // Stop any in-flight conversion cleanly: signal cancellation, then join the
+        // worker so the subprocess is killed/reaped and its `Scratch` temp directory
+        // is removed before the process exits.
+        for mut item in self.converting.drain(..) {
+            item.cancel.store(true, Ordering::Relaxed);
+            if let Some(worker) = item.worker.take() {
+                let _ = worker.join();
+            }
+        }
+        // Finish and join any in-flight GIF encoder so a recorded clip is flushed
+        // and closed cleanly instead of being truncated mid-write at exit.
+        match std::mem::replace(&mut self.clip, Clip::Idle) {
+            Clip::Recording(recorder) => {
+                let (worker, _) = recorder.finish();
+                let _ = worker.join();
+            }
+            Clip::Saving(worker, _) => {
+                let _ = worker.join();
+            }
+            Clip::Idle => {}
+        }
         if let Some(Ok(stream)) = self.audio.take() {
             if let Err(why) = stream.pause() {
                 eprintln!("audio: {why}");
@@ -1340,6 +1573,8 @@ impl App {
             pending,
             converting,
             audio: audio_state,
+            audio_dropped_accum,
+            audio_dropped,
             effects,
             history,
             grab,
@@ -1406,6 +1641,11 @@ impl App {
             // missed: two locks a frame, each held for a store.
             stream.set_muted(!settings.sound);
             stream.set_volume(settings.volume);
+            *audio_dropped_accum += stream.take_dropped();
+        }
+        if !settings.sound {
+            *audio_dropped_accum = 0;
+            *audio_dropped = 0;
         }
 
         // A held body is pulled toward the pointer before the step, so the
@@ -1439,7 +1679,16 @@ impl App {
                         .iter()
                         .enumerate()
                         .filter(|(_, hit)| hit.age <= dt * 1.001)
-                        .map(|(i, hit)| (audio::hit_for(hit, sim::ROOM_HALF_X), i as u64))
+                        .map(|(i, hit)| {
+                            (
+                                audio::hit_for_profile(
+                                    hit,
+                                    sim::ROOM_HALF_X,
+                                    settings.sound_profile,
+                                ),
+                                i as u64,
+                            )
+                        })
                         .collect();
                     stream.note(hits);
                 }
@@ -1465,6 +1714,7 @@ impl App {
         *stat_timer += raw_dt;
         if *stat_timer > 0.25 {
             *stat_timer = 0.0;
+            *audio_dropped = std::mem::take(audio_dropped_accum);
             // Paused belongs in the readout and not only on the button: the
             // keyboard does this without anyone looking at the panel, and a
             // frame-step of a running room is not a frame-step at all.
@@ -1498,6 +1748,7 @@ impl App {
             },
             saving: matches!(clip, Clip::Saving(..)),
             dialog_open: dialog.is_some(),
+            audio_dropped: *audio_dropped,
         };
         let full_out = {
             let (settings, world, camera, readout, req, imports, extra) = (
@@ -1526,18 +1777,42 @@ impl App {
         // Anything that replaces or reorders the bodies invalidates what points
         // at them by index: the held body, and every trail.
         let mut bodies_replaced = false;
+        if let Some(preset_idx) = req.preset {
+            App::apply_preset(settings, world, shapes, preset_idx);
+            history.clear();
+            bodies_replaced = true;
+        }
         // Reset replaces the bodies but leaves the tuned gravity and bounce
         // alone, so it has to happen out here where the whole world is reachable.
         if req.reset {
             App::reset(settings, world);
             bodies_replaced = true;
         }
-        if settings.count != count_before {
+        if settings.count != count_before && req.preset.is_none() {
             App::set_count(settings, world, settings.count);
             bodies_replaced = true;
         }
-        if settings.primitive_hulls != hulls_before {
+        if settings.primitive_hulls != hulls_before && req.preset.is_none() {
             App::set_primitive_hulls(world, shapes, settings.primitive_hulls);
+        }
+        if let Some(shape_index) = req.spawn_import {
+            if shape_index >= geom::PRIMITIVE_NAMES.len() && shape_index < shapes.len() {
+                let copies = world.bodies.iter().filter(|b| b.shape == shape_index).count();
+                App::spawn_import_body(settings, world, shape_index, copies);
+            }
+        }
+        if let Some(shape_index) = req.remove_import {
+            if App::remove_import(
+                settings,
+                world,
+                shapes,
+                &mut gpu.shape_mesh,
+                imports,
+                shape_index,
+            ) {
+                history.clear();
+                bodies_replaced = true;
+            }
         }
         // Rewinding. Both forms pause first: a room that is running would
         // simply play forward again from wherever it was put.
@@ -1568,15 +1843,12 @@ impl App {
         }
         if req.clear {
             App::clear_all(settings, world, shapes, &mut gpu.shape_mesh, imports);
-            // Nothing asked for a body any more, so neither the queue nor the answers
-            // still coming back. Dropping a receiver is the whole cancellation: the
-            // worker's `send` then fails, and it already ignores that. It does not stop
-            // the tool that is already running — `run_capped` polls a child process with
-            // no cancellation hook — so a Blender started a second ago finishes its
-            // conversion and throws the result away, holding its own CPU and temp
-            // directory until it does. Stopping it would mean a flag the poll loop reads;
-            // for a control this rare, discarding the answer is the cheaper honest half.
-            converting.clear();
+            // Nothing asked for a body any more: cancel any running conversion (the
+            // poll loop kills and reaps the child and deletes its temp directory) and
+            // drop the receivers so nothing can land in the emptied room.
+            for item in converting.drain(..) {
+                item.cancel.store(true, Ordering::Relaxed);
+            }
             // Queued but not yet started, which is the window a drop leaves open: the
             // drop handler runs between frames, and `x` is handled in the same draw as
             // the queue below, so a file dropped just before the press would otherwise
@@ -1707,6 +1979,9 @@ impl App {
         let mut queued = std::mem::take(pending);
         queued.extend(req.imports.iter().cloned());
         let mut waiting = Vec::new();
+        let import_opts = import::ImportOptions {
+            z_up: settings.import_z_up,
+        };
         for path in queued {
             if import::needs_converter(&path) {
                 // One conversion at a time, the rest left in `pending` in the order they
@@ -1724,21 +1999,30 @@ impl App {
                 // that takes ten seconds has to say what it is busy with, or it is
                 // indistinguishable from the window having frozen.
                 let (answer, receiver) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
                 let name = path.display().to_string();
                 settings.import_note = format!(
                     "converting {name} — this format has no reader in the app, so an \
                      external tool has to look at it and that takes a few seconds"
                 );
-                std::thread::spawn(move || {
-                    let _ = answer.send(import::import_path(&path).map_err(|e| e.to_string()));
+                let worker = std::thread::spawn(move || {
+                    let result = import::import_path_with(&path, import_opts, &worker_cancel)
+                        .map_err(|e| e.to_string());
+                    let _ = answer.send(result);
                 });
                 // The name travels with the receiver: a failure has to say which file
                 // failed once more than one is in the queue, and the panel has to say
                 // what is busy right now without depending on a note nothing owns.
-                converting.push((name, receiver));
+                converting.push(Converting {
+                    name,
+                    receiver,
+                    cancel,
+                    worker: Some(worker),
+                });
                 continue;
             }
-            App::import_one(settings, world, shapes, gpu, imports, &path);
+            App::import_one(settings, world, shapes, gpu, imports, &path, import_opts);
         }
         // Deferred work goes back where the next frame will find it, in order.
         pending.extend(waiting);
@@ -1749,7 +2033,7 @@ impl App {
         // for as long as that stays true.
         settings.import_converting = converting
             .first()
-            .map(|(name, _)| (name.clone(), pending.len()));
+            .map(|item| (item.name.clone(), pending.len()));
         // Frame-steps are asked for here and paid by the *next* frame's physics
         // block, which is what keeps a scrubbed step exactly FRAME_STEP long.
         if req.steps > 0 {
@@ -1924,6 +2208,23 @@ impl App {
         window.pre_present_notify();
         gpu.gfx.queue.present(surface_texture);
 
+        // Clean PNG screenshot of the 3D scene alone (no HUD), rendered after the
+        // main submit so the staged instance/uniform buffers never collide.
+        if req.screenshot {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let path = record::default_screenshot_path(stamp);
+            settings.record_note = match gpu.gfx.render_to_pixels(&scene, width, height) {
+                Ok(pixels) => match record::save_png(&path, width, height, &pixels) {
+                    Ok(()) => format!("✓ saved {}", path.display()),
+                    Err(e) => format!("✗ {e}"),
+                },
+                Err(e) => format!("✗ {e}"),
+            };
+        }
+
         // A clip frame, when one is due: the same scene again at the clip's own
         // size, with no panel. It has to follow the submit above — both renders
         // stage into the same buffers, and a buffer is read when its commands
@@ -1979,6 +2280,14 @@ struct HudRequests {
     open: bool,
     /// Start a clip, or stop the one that is running.
     record: bool,
+    /// Save a clean PNG of the 3D scene alone (no HUD).
+    screenshot: bool,
+    /// Apply one of [`SCENE_PRESETS`].
+    preset: Option<usize>,
+    /// Spawn another body of an already-imported shape index.
+    spawn_import: Option<usize>,
+    /// Remove a single imported shape index and all bodies using it.
+    remove_import: Option<usize>,
 }
 
 /// What the panel shows but does not own: state that lives on `App` and only
@@ -1994,6 +2303,8 @@ struct HudExtra {
     /// A finished clip is still being written.
     saving: bool,
     dialog_open: bool,
+    /// Hits turned away by the audio voice ceiling in the recent window.
+    audio_dropped: usize,
 }
 
 /// Parse a seed the way the probe's `--seed` does — decimal, or hex behind `0x` —
@@ -2067,7 +2378,7 @@ fn hud(
     // event target was an input element. The seed box is that widget now, so a
     // typed `.` or a typed `0x` stays in the box.
     if ui.memory(|m| m.focused().is_none()) {
-        let (space, k, r, w, period, h, f, c, x, comma, o, v, s) = ui.input_mut(|i| {
+        let (space, k, r, w, period, h, f, c, x, comma, o, p, v, s) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::K),
@@ -2080,6 +2391,7 @@ fn hud(
                 i.consume_key(egui::Modifiers::NONE, egui::Key::X),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Comma),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::O),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::P),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::V),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::S),
             )
@@ -2090,6 +2402,9 @@ fn hud(
         }
         if o {
             req.open = true;
+        }
+        if p {
+            req.screenshot = true;
         }
         if v {
             req.record = true;
@@ -2206,8 +2521,22 @@ fn hud(
                 });
                 ui.label("space · k · r · w · . step · , back");
                 ui.label("h hud · f fullscreen · c recenters");
-                ui.label("o open · v record");
+                ui.label("o open · p screenshot · v record");
                 ui.label("click a body to hold it, let go to throw; the wheel pushes and pulls");
+                ui.separator();
+
+                ui.label("presets");
+                ui.horizontal_wrapped(|ui| {
+                    for (i, preset) in SCENE_PRESETS.iter().enumerate() {
+                        if ui
+                            .button(preset.name)
+                            .on_hover_text(preset.hint)
+                            .clicked()
+                        {
+                            req.preset = Some(i);
+                        }
+                    }
+                });
                 ui.separator();
 
                 // Rewind. The slider's right-hand end is the present; dragging
@@ -2235,6 +2564,13 @@ fn hud(
                 }
 
                 ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Screenshot")
+                        .on_hover_text("p — a clean PNG of the room, without this panel")
+                        .clicked()
+                    {
+                        req.screenshot = true;
+                    }
                     let label = if extra.recording.is_some() { "Stop" } else { "Record" };
                     if ui
                         .add_enabled(!extra.saving, egui::Button::new(label))
@@ -2338,9 +2674,9 @@ fn hud(
                 ui.separator();
                 ui.checkbox(&mut world.collide, "body collisions");
                 ui.checkbox(&mut world.hulls, "hull colliders")
-                    .on_hover_text("imported objects collide as their convex hull, not a sphere");
-                ui.checkbox(&mut settings.primitive_hulls, "…for the faceted primitives too")
-                    .on_hover_text("cubes land flat; off is the browser build's all-spheres model");
+                    .on_hover_text("objects collide as their convex hull instead of as a sphere");
+                ui.checkbox(&mut settings.primitive_hulls, "…for the built-in primitives too")
+                    .on_hover_text("shapes land flat on their faces/sides; off is the browser build's all-spheres model");
                 ui.checkbox(&mut settings.wireframe, "wireframe");
                 ui.checkbox(&mut settings.shadows, "shadows")
                     .on_hover_text("cast from the ceiling light; off uses the ground blobs");
@@ -2360,6 +2696,32 @@ fn hud(
                             .text("volume")
                             .show_value(false),
                     );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("scale");
+                        for scale in audio::Scale::ALL {
+                            ui.selectable_value(
+                                &mut settings.sound_profile.scale,
+                                scale,
+                                scale.label(),
+                            );
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("material");
+                        for timbre in audio::Timbre::ALL {
+                            ui.selectable_value(
+                                &mut settings.sound_profile.timbre,
+                                timbre,
+                                timbre.label(),
+                            );
+                        }
+                    });
+                    if extra.audio_dropped > 0 {
+                        ui.label(format!(
+                            "audio cap: {} hits turned away",
+                            extra.audio_dropped
+                        ));
+                    }
                 }
                 ui.checkbox(&mut camera.auto_orbit, "auto-orbit");
 
@@ -2405,15 +2767,33 @@ fn hud(
                 if imports.is_empty() {
                     ui.label("nothing imported");
                 } else {
-                    // Listed by name, so it is visible which bodies came off disk
-                    // and which file the note under them is about.
+                    // Listed by name, with controls to drop another copy or remove
+                    // one imported shape without clearing the whole room.
                     for imported in imports {
-                        ui.label(format!(
-                            "{} · {} triangles",
-                            imported.source, imported.triangles
-                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "{} · {} triangles",
+                                imported.source, imported.triangles
+                            ));
+                            if ui
+                                .small_button("+1")
+                                .on_hover_text("spawn another copy of this object")
+                                .clicked()
+                            {
+                                req.spawn_import = Some(imported.shape_index);
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("remove this imported object from the room")
+                                .clicked()
+                            {
+                                req.remove_import = Some(imported.shape_index);
+                            }
+                        });
                     }
                 }
+                ui.checkbox(&mut settings.import_z_up, "Z-up (CAD)")
+                    .on_hover_text("rotate incoming files from Z-up into Y-up");
                 ui.label(format!(
                     "import {} — drag a file onto the window, or type its path",
                     import::supported_hint()
@@ -2484,12 +2864,14 @@ mod tests {
             import_draft: String::new(),
             import_note: String::new(),
             import_converting: None,
+            import_z_up: false,
             hovered_file: None,
             shadows: true,
             trails: false,
             sparks: true,
             sound: false,
             volume: 0.7,
+            sound_profile: audio::SoundProfile::default(),
             audio_note: None,
             primitive_hulls: false,
             record_note: String::new(),
@@ -2541,9 +2923,24 @@ mod tests {
         let (dead_answer, dead) = mpsc::channel::<Result<Import, String>>();
         drop(dead_answer);
         let mut converting = vec![
-            ("a.fbx".to_owned(), done),
-            ("b.fbx".to_owned(), slow),
-            ("c.fbx".to_owned(), dead),
+            Converting {
+                name: "a.fbx".to_owned(),
+                receiver: done,
+                cancel: Arc::new(AtomicBool::new(false)),
+                worker: None,
+            },
+            Converting {
+                name: "b.fbx".to_owned(),
+                receiver: slow,
+                cancel: Arc::new(AtomicBool::new(false)),
+                worker: None,
+            },
+            Converting {
+                name: "c.fbx".to_owned(),
+                receiver: dead,
+                cancel: Arc::new(AtomicBool::new(false)),
+                worker: None,
+            },
         ];
 
         done_answer
@@ -2694,6 +3091,7 @@ mod tests {
             // a hover label that only exists mid-drag, and a path wider than the
             // panel all have to survive the narrow window.
             if frame == 1 {
+                settings.sound = true;
                 settings.import_note = format!(
                     "✓ big: 21844 triangles, {} vertices — 8156 dropped by the index \
                      limit\nwireframe edges capped at 60000 segments",
@@ -2721,6 +3119,7 @@ mod tests {
                         recording: Some(1.5),
                         saving: false,
                         dialog_open: false,
+                        audio_dropped: 12,
                     },
                 );
             });
@@ -3053,13 +3452,92 @@ mod tests {
         for i in HULL_PRIMITIVES {
             assert!(world.colliders[i].is_some(), "{} has no hull", geom::PRIMITIVE_NAMES[i]);
         }
-        // sphere, capsule, torus
-        for i in [0, 2, 3] {
-            assert!(world.colliders[i].is_none(), "{} should stay a sphere", geom::PRIMITIVE_NAMES[i]);
-        }
+        // Only the sphere stays on the analytic sphere collider.
+        assert!(world.colliders[0].is_none(), "sphere should stay a sphere");
         let cube = world.colliders[1].as_ref().unwrap();
         assert_eq!((cube.verts.len(), cube.planes.len()), (8, 6));
         App::set_primitive_hulls(&mut world, &shapes, false);
         assert!(world.colliders.iter().all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn removing_one_import_keeps_remaining_imports_and_tables_aligned() {
+        let mut settings = test_settings();
+        let mut world = World::default();
+        let mut shapes = geom::all_primitives();
+        let keep = geom::PRIMITIVE_NAMES.len();
+        let mut handles: Vec<usize> = (0..keep).collect();
+        let mut imports = Vec::new();
+
+        // Register two imported shapes: index `keep` and `keep + 1`.
+        for (k, name) in ["first", "second"].into_iter().enumerate() {
+            let idx = shapes.len();
+            shapes.push(ShapeDef {
+                mesh: geom::quad_mesh(),
+                color: [1.0, 1.0, 1.0],
+                gloss: import::DEFAULT_GLOSS,
+            });
+            handles.push(100 + k);
+            world.colors.push([0.1 * (k as f32 + 1.0); 3]);
+            world.colliders.resize(idx, None);
+            world.colliders.push(None);
+            imports.push(ImportedShape {
+                source: name.to_owned(),
+                shape_index: idx,
+                triangles: 2,
+            });
+            App::spawn_import_body(&settings, &mut world, idx, k);
+        }
+        // Spawn a second copy of the second import as well.
+        App::spawn_import_body(&settings, &mut world, keep + 1, 2);
+        assert_eq!(world.bodies.len(), 3);
+
+        // Remove the first import (`keep`): the second import shifts down to `keep`.
+        assert!(App::remove_import(
+            &mut settings,
+            &mut world,
+            &mut shapes,
+            &mut handles,
+            &mut imports,
+            keep,
+        ));
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].source, "second");
+        assert_eq!(imports[0].shape_index, keep);
+        assert_eq!(world.bodies.len(), 2);
+        assert!(world.bodies.iter().all(|b| b.shape == keep));
+        assert_eq!(shapes.len(), keep + 1);
+        assert_eq!(handles.len(), keep + 1);
+        assert_eq!(handles[keep], 101);
+        assert_eq!(world.colors.len(), keep + 1);
+
+        // Refuses out-of-range or built-in indices.
+        assert!(!App::remove_import(
+            &mut settings,
+            &mut world,
+            &mut shapes,
+            &mut handles,
+            &mut imports,
+            0,
+        ));
+    }
+
+    #[test]
+    fn every_scene_preset_applies_cleanly_and_steps_without_incident() {
+        let shapes = geom::all_primitives();
+        for (i, preset) in SCENE_PRESETS.iter().enumerate() {
+            let mut settings = test_settings();
+            let mut world = World::default();
+            App::apply_preset(&mut settings, &mut world, &shapes, i);
+            assert_eq!(settings.count, preset.count, "{}", preset.name);
+            assert_eq!(world.bodies.len(), preset.count, "{}", preset.name);
+            assert_eq!(world.gravity, preset.gravity, "{}", preset.name);
+            world.step(FRAME_STEP);
+            assert!(
+                world.bodies.iter().all(|b| b.pos.is_finite() && b.vel.is_finite()),
+                "{} produced non-finite state",
+                preset.name
+            );
+        }
     }
 }

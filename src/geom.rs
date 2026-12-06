@@ -43,8 +43,8 @@ pub struct Vertex {
 pub struct Mesh {
     pub name: &'static str,
     pub vertices: Vec<Vertex>,
-    pub indices: Option<Vec<u16>>,
-    pub edges: Vec<u16>,
+    pub indices: Option<Vec<u32>>,
+    pub edges: Vec<u32>,
     /// One RGBA colour per vertex, multiplied into the body's own colour.
     /// `None` is white throughout, which is every mesh generated here; only a
     /// glTF import, which can carry several materials in one object, fills it.
@@ -198,7 +198,7 @@ fn key_of(vertices: &[Vertex], index: u32) -> [i64; 3] {
 /// index list. Keying on position rather than index means meshes whose faces
 /// duplicate their vertices (flat shading, UV seams) still get single, clean
 /// wireframe lines instead of one line per adjacent face.
-fn dedupe_edges(vertices: &[Vertex], pairs: &[(u32, u32)]) -> Vec<u16> {
+fn dedupe_edges(vertices: &[Vertex], pairs: &[(u32, u32)]) -> Vec<u32> {
     let mut seen: HashSet<([i64; 3], [i64; 3])> = HashSet::new();
     let mut lines = Vec::new();
     for &(ia, ib) in pairs {
@@ -211,8 +211,8 @@ fn dedupe_edges(vertices: &[Vertex], pairs: &[(u32, u32)]) -> Vec<u16> {
         if !seen.insert(id) {
             continue;
         }
-        lines.push(ia as u16);
-        lines.push(ib as u16);
+        lines.push(ia);
+        lines.push(ib);
     }
     lines
 }
@@ -256,7 +256,7 @@ fn make_mesh(name: &'static str, b: Builder, normalize: bool) -> Mesh {
         indices: if b.idx.is_empty() {
             None
         } else {
-            Some(b.idx.iter().map(|&i| i as u16).collect())
+            Some(b.idx)
         },
         colors: None,
         edges,

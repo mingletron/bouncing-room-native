@@ -45,7 +45,7 @@ fn assert_rules(import: &import::Import, label: &str) {
     assert_eq!(indices.len() % 3, 0, "{label}: a ragged index buffer");
     assert!(
         mesh.vertex_count() <= import::MAX_VERTS,
-        "{label}: {} vertices is over the u16 budget of {}",
+        "{label}: {} vertices is over the vertex budget of {}",
         mesh.vertex_count(),
         import::MAX_VERTS
     );
@@ -122,53 +122,19 @@ fn a_binary_stl_whose_header_says_solid_is_still_read_as_binary() {
 }
 
 #[test]
-fn an_over_budget_mesh_arrives_sampled_through_the_file_not_cut_from_the_front() {
+fn a_dense_stl_past_the_old_16_bit_limit_arrives_whole_with_32_bit_indices() {
     let import = load("crumple.stl");
-    let kept = import.mesh.triangle_count();
-    assert!(kept > 0, "an over-budget mesh still has to arrive");
-    assert!(
-        import.dropped_triangles > 0,
-        "nothing was reported as left out: {} faces, {} vertices, notes {:?}",
-        kept,
-        import.mesh.vertex_count(),
-        import.notes
-    );
     assert_eq!(
-        kept + import.dropped_triangles,
+        import.mesh.triangle_count(),
         24_200,
-        "what survived plus what was left out has to equal the file's facets"
+        "all 24 200 facets of crumple.stl should arrive whole under u32 indices"
     );
+    assert_eq!(import.dropped_triangles, 0);
     assert!(
-        import
-            .notes
-            .iter()
-            .any(|n| n.contains("sampled out") && n.contains("u16")),
-        "the reduction has to be reported: {:?}",
-        import.notes
+        import.mesh.vertex_count() > 65_536,
+        "crumple.stl has {} welded vertices, exercising 32-bit indices",
+        import.mesh.vertex_count()
     );
-
-    // The reason sampling beats cutting: the kept geometry still spans the whole
-    // object. The facets are generated in row-major order, so keeping the first
-    // `kept` of them would cover roughly the first half of the x range — about
-    // 0.59 of normalised space — while a stride reaches all 1.17 of it.
-    let extent = |axis: usize| -> (f32, f32) {
-        import
-            .mesh
-            .vertices
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(lo, hi), v| {
-                (lo.min(v.position[axis]), hi.max(v.position[axis]))
-            })
-    };
-    for axis in 0..3 {
-        let (lo, hi) = extent(axis);
-        assert!(
-            hi - lo > 1.0,
-            "axis {axis} only covers {:.3} of normalised space, so this mesh was \
-             cut rather than sampled",
-            hi - lo
-        );
-    }
     assert_rules(&import, "crumple.stl");
 }
 

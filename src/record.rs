@@ -58,6 +58,32 @@ pub fn default_clip_path(stamp: u64) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Somewhere sensible to put a screenshot: `~/Pictures` when it exists,
+/// otherwise the working directory.
+pub fn default_screenshot_path(stamp: u64) -> PathBuf {
+    let name = format!("bouncing-room-{stamp}.png");
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = Path::new(&home).join("Pictures");
+        if dir.is_dir() {
+            return dir.join(name);
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Write tightly packed RGBA8 pixels (`width * height * 4` bytes) to a PNG file.
+pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if rgba.len() != (width as usize).saturating_mul(height as usize).saturating_mul(4) {
+        return Err("screenshot pixel buffer size mismatch".to_owned());
+    }
+    let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
 impl Recorder {
     pub fn start(path: PathBuf, width: u32, height: u32) -> Result<Recorder, String> {
         let (w, h) = (
@@ -167,6 +193,22 @@ mod tests {
         worker.join().unwrap().unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..6], b"GIF89a");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_png_writes_a_valid_png_and_rejects_bad_lengths() {
+        let dir = std::env::temp_dir().join(format!("bouncing-room-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        assert!(save_png(&path, 8, 8, &[0u8; 10]).is_err());
+        save_png(&path, 8, 8, &vec![128u8; 8 * 8 * 4]).expect("writes valid PNG");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            default_screenshot_path(42).extension().and_then(|e| e.to_str()),
+            Some("png")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
